@@ -167,9 +167,10 @@ interface MechanicalArtifact {
   canonicalBlock: string | undefined;
   lineName: string;
   /**
-   * Remediation command override for surfaces `totem init` does not write yet
-   * (core defaults to `totem init` when omitted) — an inert remedy is worse
-   * than none (#2532 slice-1 falsification round).
+   * Remediation override for surfaces whose remedy is not a bare `totem init`
+   * (core defaults to `totem init` when omitted): a surface init does not write,
+   * or one it writes only under a condition the hint must state — an inert
+   * remedy is worse than none (#2532 slice-1 falsification round).
    */
   installHint?: string;
 }
@@ -228,16 +229,26 @@ function mechanicalArtifactsFor(
         markers,
         canonicalBlock: extract(s.content, markers),
         lineName: `Parity: agents-skills (${s.name})`,
-        // totem init does not write this surface until #2532 slice 2 — the
-        // honest remedy today is the byte-copy from the Claude twin. Descriptive
-        // prose, not a literal command (#2559 cross-bot round): `cp` is not
-        // cmd.exe-portable, the skip state means the destination dir does not
-        // exist yet, the twin itself can be absent, and doctor may run from a
-        // subdirectory of gitRoot.
+        // totem init writes this surface since mmnto-ai/totem#2899 (the
+        // mmnto-ai/totem#2532 slice-2 charter, mmnto-ai/totem#2788) wherever
+        // the init cwd carries an `.agents/` directory, so re-running init from
+        // the repository root is a remedy in the missing and the drifted states.
+        // In the markers-absent state it is NOT: a plain init preserves a
+        // marker-stripped twin (the same preserve the `.claude` copy gets), so
+        // the hint says so and names the flag that overwrites — one hint is
+        // threaded into all three branches, and a remedy that is inert in the
+        // branch it is read in is the class this field exists to prevent. The
+        // byte-copy stays named as the hand remedy for a checkout that cannot
+        // run init. Descriptive prose, not a literal command (#2559 cross-bot
+        // round): `cp` is not cmd.exe-portable, the skip state means the
+        // destination dir does not exist yet, the twin itself can be absent,
+        // and doctor may run from a subdirectory of gitRoot.
         installHint:
           `a byte-copy of .claude/skills/${s.name}/SKILL.md into .agents/skills/${s.name}/ ` +
-          `(create the directory first; totem init materializes the twin if absent, ` +
-          `and learns this surface in mmnto-ai/totem#2532 slice 2)`,
+          `(create the directory first), or run totem init from the repository root, ` +
+          `which writes the twin wherever an .agents/ directory exists — a marker-stripped ` +
+          `twin is preserved by init; pass --force-skill-refresh to overwrite it ` +
+          `(mmnto-ai/totem#2899)`,
       }));
     case 'review-reply-skill-content':
       return [
@@ -361,15 +372,24 @@ function lockContentPackageDirFor(contractId: string, gitRoot: string): string |
  */
 interface HookRenderOptionsShape {
   tier: 'strict' | 'standard';
+  /** `hooks.agentArming` (absent ⇒ `'off'`), rendered into the two enforcement
+   *  hooks since mmnto-ai/totem#3130; a hook rendered at the other value is
+   *  genuine drift between the tracked config and the installed hook. */
+  agentArming: 'off' | 'strict';
   totemDir: string;
   fallbackCmd: string;
 }
 
 interface HookBuilderSource {
-  buildPreCommitHook: (options: { tier: 'strict' | 'standard'; totemDir: string }) => string;
+  buildPreCommitHook: (options: {
+    tier: 'strict' | 'standard';
+    agentArming: 'off' | 'strict';
+    totemDir: string;
+  }) => string;
   buildPrePushHook: (options: {
     fallbackCmd: string;
     tier: 'strict' | 'standard';
+    agentArming: 'off' | 'strict';
     totemDir: string;
   }) => string;
   buildHookContent: (options: { fallbackCmd: string; totemDir: string }) => string;
@@ -656,6 +676,11 @@ export async function checkParity(cwd: string): Promise<ParityCheckResult> {
   // at the CONFIGURED tier — a hook on disk that does not match its repo's configured
   // tier is genuine drift, which the content compare correctly surfaces.
   let hookTier: 'strict' | 'standard' = 'standard';
+  // Agent arming the two enforcement hooks were rendered at, from the SAME
+  // repo-local config load (config.hooks.agentArming; mmnto-ai/totem#3130) —
+  // config-only, so a mismatch is genuine drift. Absent, or no repo-local config,
+  // resolves to the installer's DEFAULT_AGENT_ARMING at the render site below.
+  let hookAgentArming: 'off' | 'strict' | undefined;
   // Totem directory the git hooks were rendered at, resolved from the SAME
   // repo-local config load as the tier (mmnto-ai/totem#2692 C6): a hook naming
   // `.totem/` in a repo that configured something else is genuine drift, and the
@@ -685,6 +710,7 @@ export async function checkParity(cwd: string): Promise<ParityCheckResult> {
       const config = await loadConfig(configPath);
       configValue = config.orient?.parityManifest;
       hookTier = config.hooks?.tier ?? 'standard';
+      hookAgentArming = config.hooks?.agentArming;
       // A value the hooks cannot be rendered for (`.`, a `..` segment, …) never
       // produced installed hooks — the installer refuses it — so the canonical is
       // regenerated at the default rather than letting a builder throw mid-row
@@ -820,6 +846,7 @@ export async function checkParity(cwd: string): Promise<ParityCheckResult> {
         buildPrePushHook,
         buildHookContent,
         buildPostCheckoutHookContent,
+        DEFAULT_AGENT_ARMING,
         getFallbackCommand,
         resolveHooksDir,
         TOTEM_PRECOMMIT_MARKER,
@@ -1194,15 +1221,27 @@ export async function checkParity(cwd: string): Promise<ParityCheckResult> {
             const parityHooksDir = resolveHooksDir(gitRoot) ?? path.join(gitRoot, '.git', 'hooks');
             generatedArtifacts = gitHookArtifactsFor(
               parityHooksDir,
-              { tier: hookTier, totemDir: hookTotemDir, fallbackCmd },
+              {
+                tier: hookTier,
+                agentArming: hookAgentArming ?? DEFAULT_AGENT_ARMING,
+                totemDir: hookTotemDir,
+                fallbackCmd,
+              },
               hookBuilders,
             );
             artifactLabel = 'git hook';
             // --force so the remediation actually repairs a stale hook: bare
             // `totem hook install` only drift-repairs a totem-OWNED whole file, but
             // --force is the always-correct instruction for any drift class incl. a
-            // user hook with an appended totem block (mmnto-ai/totem#2138).
-            installCommand = 'totem hook install --force';
+            // user hook with an appended totem block (mmnto-ai/totem#2138). One class
+            // it does not clear (mmnto-ai/totem#3130): this canonical is rendered at
+            // the CONFIGURED tier, standard when none is declared, while the installer
+            // keeps a `--strict`-installed hook strict under a tier-less block — so
+            // the line says how to step the tier down, after a shell comment marker
+            // so the command stays copy-paste safe; aligning this row's tier axis
+            // with the Git Hooks row's (the installed tier, A10) is a follow-up.
+            installCommand =
+              'totem hook install --force  # a hook installed with --strict under a config that declares no hooks.tier re-renders strict and stays drift here: declare hooks.tier, or pass --standard, to step it down';
           } else if (c.id === 'session-start-orientation') {
             generatedArtifacts = sessionStartArtifactsFor(gitRoot, sessionStartTemplates);
             artifactLabel = 'SessionStart hook';

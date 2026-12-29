@@ -21,11 +21,13 @@ import { describe, expect, it, vi } from 'vitest';
 interface WiringHandlers {
   mailCommand: (opts: Record<string, unknown>) => void;
   deriveSeatCommand: (opts: Record<string, unknown>) => void;
+  mailSend: (opts: Record<string, unknown>) => void;
   mailReply: (source: string, opts: Record<string, unknown>) => void;
   markSource: (source: string, opts: Record<string, unknown>) => void;
+  mailVerify: (target: string, opts: Record<string, unknown>) => void;
 }
 
-/** Mirror of the `mail` poll + `mail reply` / `mail mark` registration in index.ts. */
+/** Mirror of the `mail` poll + `mail send` / `mail reply` / `mail mark` / `mail verify` registration in index.ts. */
 function buildMailProgram(handlers: WiringHandlers): Command {
   const program = new Command();
   program.exitOverride(); // throw on parse error instead of process.exit
@@ -86,16 +88,35 @@ function buildMailProgram(handlers: WiringHandlers): Command {
     );
 
   mailCmd
+    .command('send')
+    .requiredOption('--to <agent>', 'Recipient agent-id')
+    .requiredOption('--subject <text>', 'Subject line')
+    .option('--slug <slug>', 'Filename slug override')
+    .option('--workspace <path>', 'Workspace for dir-derived recipient validation')
+    .action((opts: Record<string, unknown>, cmd: Command) => {
+      // EXACT translation from index.ts (mmnto-ai/totem#2939): the parent `mail`
+      // claims `--workspace` even after the subcommand (the mmnto-ai/totem#2097
+      // seam), so the action reads it back with optsWithGlobals and spreads its
+      // own opts first.
+      const { workspace } = cmd.optsWithGlobals<{ workspace?: string }>();
+      handlers.mailSend({ ...opts, workspace });
+    });
+
+  mailCmd
     .command('reply <source>')
     .option('--from <agent>', 'Sender agent-id')
     .option('--to <agent>', 'Override the inferred recipient')
     .option('--subject <text>', 'Override the inferred subject')
+    .option('--slug <slug>', 'Filename slug override (mmnto-ai/totem#2929)')
+    .option('--workspace <path>', 'Workspace for dir-derived recipient validation')
     .option('--no-mark', 'Do NOT mark the source dispatch processed')
-    .action((source: string, opts: { mark?: boolean } & Record<string, unknown>) => {
+    .action((source: string, opts: { mark?: boolean } & Record<string, unknown>, cmd: Command) => {
       // EXACT translation from index.ts: strip the CLI-only negation flag and
-      // map it into the lib's opt-out.
+      // map it into the lib's opt-out; `--workspace` read back through the
+      // parent's scope (mmnto-ai/totem#2939).
       const { mark, ...rest } = opts;
-      handlers.mailReply(source, { ...rest, noMark: mark === false });
+      const { workspace } = cmd.optsWithGlobals<{ workspace?: string }>();
+      handlers.mailReply(source, { ...rest, workspace, noMark: mark === false });
     });
 
   mailCmd
@@ -105,6 +126,19 @@ function buildMailProgram(handlers: WiringHandlers): Command {
       handlers.markSource(source, opts);
     });
 
+  mailCmd
+    .command('verify <path>')
+    .option('--workspace <path>', 'Workspace for roster resolution')
+    .option('--json', 'Emit the structured verify result on stdout')
+    .action((target: string, _opts: { workspace?: string; json?: boolean }, cmd: Command) => {
+      // EXACT translation from index.ts (mmnto-ai/totem#2887 ask 3): the
+      // parent `mail` claims `--json` / `--workspace` even after the
+      // subcommand (the #2097 seam), so the action reads them back with
+      // optsWithGlobals and passes exactly the two the lib and the wrapper take.
+      const { json, workspace } = cmd.optsWithGlobals<{ json?: boolean; workspace?: string }>();
+      handlers.mailVerify(target, { workspace, json });
+    });
+
   return program;
 }
 
@@ -112,12 +146,111 @@ function handlers() {
   return {
     mailCommand: vi.fn(),
     deriveSeatCommand: vi.fn(),
+    mailSend: vi.fn(),
     mailReply: vi.fn(),
     markSource: vi.fn(),
+    mailVerify: vi.fn(),
   };
 }
 
 describe('mail CLI command-surface (Commander wiring, mmnto-ai/totem#2396 + #2204)', () => {
+  it('`mail reply <source> --slug <slug>` reaches the lib as `slug` beside the mark translation (mmnto-ai/totem#2929)', () => {
+    const h = handlers();
+    buildMailProgram(h).parse(['node', 'totem', 'mail', 'reply', 'kit.md', '--slug', 'tc-r2']);
+    expect(h.mailReply).toHaveBeenCalledTimes(1);
+    const [source, opts] = h.mailReply.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(source).toBe('kit.md');
+    expect(opts['slug']).toBe('tc-r2');
+    expect(opts['noMark']).toBe(false);
+  });
+
+  it('`mail verify <path> --json --workspace <w>` splits the wrapper flag from the lib options (mmnto-ai/totem#2887 ask 3)', () => {
+    const h = handlers();
+    buildMailProgram(h).parse([
+      'node',
+      'totem',
+      'mail',
+      'verify',
+      'd.md',
+      '--json',
+      '--workspace',
+      'ws',
+    ]);
+    expect(h.mailVerify).toHaveBeenCalledTimes(1);
+    const [target, opts] = h.mailVerify.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(target).toBe('d.md');
+    expect(opts).toEqual({ workspace: 'ws', json: true });
+  });
+
+  // ─── mmnto-ai/totem#2939: `--workspace` on send and reply reaches the lib in BOTH flag positions ───
+
+  it('`mail send --to x --subject s --workspace ws` (flag after the subcommand) reaches the lib as workspace', () => {
+    const h = handlers();
+    buildMailProgram(h).parse([
+      'node',
+      'totem',
+      'mail',
+      'send',
+      '--to',
+      'x',
+      '--subject',
+      's',
+      '--workspace',
+      'ws',
+    ]);
+    expect(h.mailSend).toHaveBeenCalledTimes(1);
+    const [opts] = h.mailSend.mock.calls[0]! as [Record<string, unknown>];
+    expect(opts).toEqual({ to: 'x', subject: 's', workspace: 'ws' });
+  });
+
+  it('`mail --workspace ws send --to x --subject s` (flag before the subcommand) reaches the lib the same way', () => {
+    const h = handlers();
+    buildMailProgram(h).parse([
+      'node',
+      'totem',
+      'mail',
+      '--workspace',
+      'ws',
+      'send',
+      '--to',
+      'x',
+      '--subject',
+      's',
+    ]);
+    expect(h.mailSend).toHaveBeenCalledTimes(1);
+    const [opts] = h.mailSend.mock.calls[0]! as [Record<string, unknown>];
+    expect(opts).toEqual({ to: 'x', subject: 's', workspace: 'ws' });
+    // The poll never fires when a subcommand is given.
+    expect(h.mailCommand).not.toHaveBeenCalled();
+  });
+
+  it('`mail reply <source> --workspace ws` reaches the lib as workspace beside the mark translation', () => {
+    const h = handlers();
+    buildMailProgram(h).parse(['node', 'totem', 'mail', 'reply', 'kit.md', '--workspace', 'ws']);
+    expect(h.mailReply).toHaveBeenCalledTimes(1);
+    const [source, opts] = h.mailReply.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(source).toBe('kit.md');
+    expect(opts).toEqual({ workspace: 'ws', noMark: false });
+  });
+
+  it('`mail --workspace ws reply <source>` (flag before the subcommand) reaches the lib the same way', () => {
+    const h = handlers();
+    buildMailProgram(h).parse(['node', 'totem', 'mail', '--workspace', 'ws', 'reply', 'kit.md']);
+    expect(h.mailReply).toHaveBeenCalledTimes(1);
+    const [, opts] = h.mailReply.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(opts).toEqual({ workspace: 'ws', noMark: false });
+  });
+
+  it('send and reply without --workspace hand the lib no workspace (the lib defaults it)', () => {
+    const h = handlers();
+    buildMailProgram(h).parse(['node', 'totem', 'mail', 'send', '--to', 'x', '--subject', 's']);
+    const [sendOpts] = h.mailSend.mock.calls[0]! as [Record<string, unknown>];
+    expect(sendOpts['workspace']).toBeUndefined();
+    buildMailProgram(h).parse(['node', 'totem', 'mail', 'reply', 'kit.md']);
+    const [, replyOpts] = h.mailReply.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(replyOpts['workspace']).toBeUndefined();
+  });
+
   it('bare `mail` dispatches the poll with no seat selector', () => {
     const h = handlers();
     buildMailProgram(h).parse(['node', 'totem', 'mail']);

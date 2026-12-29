@@ -40,10 +40,15 @@ export {
 } from './badge-verifier.js';
 
 // Error hierarchy
-export type { TotemErrorCode } from './errors.js';
+export type {
+  StoreNeedsRebuildDetails,
+  StoreNeedsRebuildReason,
+  TotemErrorCode,
+} from './errors.js';
 export {
   getErrorMessage,
   rethrowAsParseError,
+  StoreNeedsRebuildError,
   TotemCompileError,
   TotemConfigError,
   TotemDatabaseError,
@@ -60,6 +65,23 @@ export { buildMissingSdkHint } from './missing-sdk.js';
 // pulling this barrel.
 export type { AtomicWriteOptions } from './fs-atomic.js';
 export { writeFileAtomicSync } from './fs-atomic.js';
+
+// Totem's own CLI, resolved explicitly for unattended spawns (mmnto-ai/totem#3008).
+// Also exported as the `@mmnto/totem/cli-resolve` subpath so callers that must
+// not load this barrel (the CLI's re-exec) can static-import it.
+export type {
+  CliResolution,
+  CliResolveFs,
+  GlobalEntry,
+  GlobalProbe,
+  LocalEntry,
+} from './cli-resolve.js';
+export {
+  NODE_CLI_RESOLVE_FS,
+  resolveGlobalEntry,
+  resolveLocalEntry,
+  resolveTotemCli,
+} from './cli-resolve.js';
 
 // Gate engine (WS3 — Proposal 288 §6.2)
 export type {
@@ -80,6 +102,35 @@ export {
   readFreezeConfig,
   RULE_COMPILATION_FREEZE_ID,
 } from './freeze.js';
+// action-policy gate (mmnto-ai/totem#3106) — consumer-authored action classes.
+export type {
+  ActionKind,
+  ActionPolicyCommandTool,
+  ActionPolicyConfig,
+  ActionPolicyDisposition,
+  ActionPolicyEnvironment,
+  ActionPolicyPathTool,
+  ActionPolicyPayload,
+  ActionPolicyRow,
+  ActionPolicyScope,
+} from './action-policy.js';
+export {
+  ACTION_KINDS,
+  ACTION_POLICY_ANY_ENVIRONMENT,
+  ACTION_POLICY_EVENT,
+  ACTION_POLICY_FILE,
+  ACTION_POLICY_OVERRIDE_ENV,
+  ACTION_POLICY_VERSION,
+  ActionKindSchema,
+  ActionPolicyConfigSchema,
+  ActionPolicyDispositionSchema,
+  ActionPolicyEnvironmentSchema,
+  actionPolicyEvaluator,
+  ActionPolicyRowSchema,
+  ActionPolicyScopeSchema,
+  parseActionPolicyPayload,
+  readActionPolicyConfig,
+} from './action-policy.js';
 export {
   evaluateGate,
   FREEZE_CHECK_EVENT,
@@ -267,6 +318,7 @@ export { createEmbedder, isOllamaAvailable } from './embedders/embedder.js';
 
 // Store
 export { TOTEM_TABLE_NAME } from './store/lance-schema.js';
+export type { ConnectOptions } from './store/lance-store.js';
 export { LanceStore } from './store/lance-store.js';
 export type { DistanceMetric } from './store/relevance.js';
 export {
@@ -391,6 +443,10 @@ export {
   validateRegex,
 } from './compiler.js';
 
+// The one blocking predicate, shared by lint and `rule list --blocking` (mmnto-ai/totem#3035)
+export type { RuleTier, RuleTierInput } from './rule-tier.js';
+export { effectiveSeverity, isBlockingRule, ruleTier } from './rule-tier.js';
+
 // Bounded regex evaluation (mmnto-ai/totem#1641)
 export {
   applyRulesToAdditionsBounded,
@@ -450,12 +506,17 @@ export {
 } from './ast-grep-query.js';
 
 // Exporter
+export type { ExportTargetResult, RenderedExport } from './exporter.js';
 export {
   exportLessons,
+  exportLessonsForRules,
   formatLessonsAsMarkdown,
   injectSentinelBlock,
+  renderLessonExport,
+  renderLessonExportsForRules,
   SENTINEL_END,
   SENTINEL_START,
+  writeRenderedExport,
 } from './exporter.js';
 
 // SARIF output
@@ -804,8 +865,9 @@ export {
 } from './sys/bash-resolver.js';
 
 // Git utilities (pure helpers — no CLI dependencies)
-export type { GitBranchDiffResult } from './sys/git.js';
+export type { GitBranchDiffResult, TotemRepoRootClass } from './sys/git.js';
 export {
+  classifyTotemRepoRootSync,
   envWithoutGitLocation,
   extractChangedFiles,
   filterDiffByPatterns,
@@ -820,11 +882,13 @@ export {
   getGitDiffStat,
   getGitLogSince,
   getGitStatus,
+  getGitStatusPorcelainRaw,
   getLatestTag,
   getOriginRepoName,
   getTagDate,
   inferScopeFromFiles,
   isFileDirty,
+  mainCheckoutFromGitFileSync,
   repoNameFromRemoteUrl,
   resolveGitRoot,
   resolveTotemRepoRootSync,
@@ -1056,11 +1120,15 @@ export type {
   SaveLegDepositResult,
 } from './artifacts/legs.js';
 export {
+  BARE_REF_REGEX_SOURCE,
   countLegFindings,
+  findBareRefsInLegDeposit,
   findLegDepositForHead,
   LEG_DEPOSIT_KNOWN_MAJOR,
   LEG_DEPOSIT_SCHEMA_VERSION,
   LEG_FINDING_SEVERITIES,
+  type LegDepositBareRef,
+  LegDepositBareRefError,
   LegDepositExistsError,
   legDepositPath,
   LegDepositSchema,
@@ -1311,6 +1379,7 @@ export type {
   RecordFixtureInput,
   StructEligResult,
   WhitelistEntry,
+  WhitelistScope,
 } from './spine/authored-rule.js';
 export {
   AUTHORED_RULE_ID_RE,
@@ -1321,6 +1390,7 @@ export {
   DeclaredEngineSchema,
   evaluateStructuralEligibility,
   mintAuthoredRuleId,
+  PROSE_EXTENSIONS,
   RecordFixtureInputSchema,
   StructEligResultSchema,
   toCompileFeed,
@@ -1534,6 +1604,24 @@ export {
   ruleBadExampleLines,
   ruleGoodExampleLines,
 } from './spine/record-runtime.js';
+// Spine: the serving writer's pure planner (mmnto-ai/totem#3036, S6 step 2)
+export type {
+  PlanServingWriteArgs,
+  ServingInput,
+  ServingPlan,
+  ServingRecord,
+  ServingReport,
+  ServingReportRow,
+  ServingRowAction,
+  ServingRowClass,
+} from './spine/serving-plan.js';
+export {
+  assertServingInputSupported,
+  parseStrictInstant,
+  planServingWrite,
+  ServingInputSchema,
+  STRICT_INSTANT_FORM,
+} from './spine/serving-plan.js';
 // Spine: Prop 310 V1 record grammar — the `.totem/rules/*.rule.yaml` parser (slice 1)
 export type {
   GlobDialectRule,

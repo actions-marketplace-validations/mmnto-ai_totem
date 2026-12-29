@@ -17,11 +17,13 @@ import {
   wrapXml,
   writeOutput,
 } from '../utils.js';
+import type { ShieldKnobContext, ShieldLegsVerdict } from './shield-enforce.js';
 // totem-context: shield-templates is a pure constants + types + prompt-strings module with no runtime logic — static import is correct and the dynamic-imports-in-CLI lint rule is a false positive here
 import {
+  describeDiffTruncation,
+  diffTruncationNotice,
   DISPLAY_TAG, // totem-context: pure constants module import
   MAX_CODE_RESULTS,
-  MAX_DIFF_CHARS,
   MAX_FILE_CONTEXT_CHARS,
   MAX_FILE_LINES,
   MAX_LESSONS,
@@ -36,6 +38,7 @@ import {
   STRUCTURAL_SYSTEM_PROMPT_V2,
   SYSTEM_PROMPT_V2,
   TAG,
+  truncateDiffForReview,
   VERDICT_RE,
 } from './shield-templates.js';
 
@@ -156,19 +159,15 @@ export function assemblePrompt(
 ): string {
   const sections: string[] = [systemPrompt];
 
-  // Diff section
+  // Diff section — cut on a file/hunk boundary when over the window, the notice
+  // outside the block (mmnto-ai/totem#2954).
   sections.push('=== DIFF ===');
   sections.push(`Changed files: ${changedFiles.join(', ')}`);
   sections.push('');
-  if (diff.length > MAX_DIFF_CHARS) {
-    sections.push(
-      wrapXml(
-        'git_diff',
-        diff.slice(0, MAX_DIFF_CHARS) + `\n... [diff truncated at ${MAX_DIFF_CHARS} chars] ...`,
-      ),
-    );
-  } else {
-    sections.push(wrapXml('git_diff', diff));
+  const truncation = truncateDiffForReview(diff);
+  sections.push(wrapXml('git_diff', truncation.delivered));
+  if (truncation.truncated) {
+    sections.push(diffTruncationNotice(truncation));
   }
 
   // Excluded generated-artifact summary (mmnto-ai/totem#2398) — bytes excluded,
@@ -232,15 +231,10 @@ export function assembleStructuralPrompt(
     sections.push(`Changed files: ${changedFiles.join(', ')}`);
   }
   sections.push('');
-  if (diff.length > MAX_DIFF_CHARS) {
-    sections.push(
-      wrapXml(
-        'git_diff',
-        diff.slice(0, MAX_DIFF_CHARS) + `\n... [diff truncated at ${MAX_DIFF_CHARS} chars] ...`,
-      ),
-    );
-  } else {
-    sections.push(wrapXml('git_diff', diff));
+  const truncation = truncateDiffForReview(diff);
+  sections.push(wrapXml('git_diff', truncation.delivered));
+  if (truncation.truncated) {
+    sections.push(diffTruncationNotice(truncation));
   }
 
   // Excluded generated-artifact summary (mmnto-ai/totem#2398) — bytes excluded,
@@ -931,12 +925,7 @@ export async function learnFromVerdict(
     wrapXml('shield_verdict', verdictContent),
     '',
     '=== DIFF UNDER REVIEW ===',
-    wrapXml(
-      'diff_under_review',
-      diff.length > MAX_DIFF_CHARS
-        ? diff.slice(0, MAX_DIFF_CHARS) + `\n... [diff truncated at ${MAX_DIFF_CHARS} chars] ...`
-        : diff,
-    ),
+    wrapXml('diff_under_review', truncateDiffForReview(diff).delivered),
   ];
 
   // Add existing lessons for dedup if embedding is available
@@ -2045,7 +2034,55 @@ async function legCoverageForCovariate(
   });
 }
 
+/**
+ * The legs gate's verdict for HEAD, for `hooks.shield.enforce:
+ * 'advisory-when-legged'` (mmnto-ai/totem#2525). It runs the REAL gate — the
+ * same seam and derivation `totem legs gate` uses — over the config this run
+ * already loaded, with the `[Legs]` scope lines silenced inside the `[Review]`
+ * run. The gate's stderr rows (the corrupt-deposit sensor) are printed, never
+ * dropped; its stdout is the legs verb's to print, so the knob reads the
+ * structured verdict instead.
+ */
+async function deriveLegsVerdictForShield(ctx: ShieldKnobContext): Promise<ShieldLegsVerdict> {
+  const { buildLegsGateDeps, runLegsGate } = await import('./legs.js');
+  const { legsVerdictFromOutcome } = await import('./shield-enforce.js');
+  const deps = await buildLegsGateDeps({
+    cwd: ctx.cwd,
+    configRoot: ctx.configRoot,
+    config: ctx.config,
+    suppressScopeNarration: true,
+  });
+  const outcome = await runLegsGate({}, deps);
+  for (const line of outcome.stderr) console.error(line);
+  return legsVerdictFromOutcome(outcome);
+}
+
+/**
+ * `totem review` — the command body runs under `hooks.shield.enforce`
+ * (mmnto-ai/totem#2525), which a `--gate` run reads once the config is loaded
+ * and applies to the run's exit status at one point. Unset, and on every
+ * non-gate run, the body's outcome propagates exactly as before.
+ */
 export async function shieldCommand(options: ShieldOptions): Promise<void> {
+  const { runUnderShieldEnforce } = await import('./shield-enforce.js');
+  const { renderCliError } = await import('../error-render.js');
+  await runUnderShieldEnforce({
+    gate: options.gate === true,
+    run: (onConfig) => shieldCommandBody(options, onConfig),
+    deriveLegs: deriveLegsVerdictForShield,
+    renderError: renderCliError,
+    // `console.error`, the stream and writer the run's own lines and the
+    // rendered error use, so the knob line lands after them, in order.
+    print: (line) => {
+      console.error(line);
+    },
+  });
+}
+
+async function shieldCommandBody(
+  options: ShieldOptions,
+  onConfig: (ctx: ShieldKnobContext) => void,
+): Promise<void> {
   const path = await import('node:path');
   const { TotemConfigError, TotemError } = await import('@mmnto/totem');
   const { getDiffForReview } = await import('../git.js');
@@ -2145,6 +2182,7 @@ export async function shieldCommand(options: ShieldOptions): Promise<void> {
   const configRoot = path.dirname(configPath);
   loadEnv(cwd);
   const config = await loadConfig(configPath);
+  onConfig({ enforce: config.hooks?.shield?.enforce, cwd, configRoot, config });
 
   // ── Executable covariate transport (Prop 304 rev-5 item 4) — read-only, zero-LLM ──
   // Short-circuits BEFORE engine boot, fan activation, and every stamp-bearing
@@ -2395,6 +2433,14 @@ export async function shieldCommand(options: ShieldOptions): Promise<void> {
   // now run inside the admission evaluator's `prepareReviewPayload` (one
   // emission path, mmnto-ai/totem#2473) — the admitted payload above already
   // carries `filteredDiff` / `filteredFiles` / `generatedArtifactSummary`.
+
+  // The delivered payload's own size (mmnto-ai/totem#2954): the resolver's
+  // raw-size warning speaks of the diff BEFORE file filtering; this one names
+  // what the lanes will actually receive and where it was cut.
+  const deliveredTruncation = truncateDiffForReview(filteredDiff);
+  if (deliveredTruncation.truncated) {
+    log.warn(DISPLAY_TAG, describeDiffTruncation(deliveredTruncation));
+  }
 
   // Extract annotations once (shared between hints and ledger)
   const annotations = extractShieldContextAnnotations(filteredFiles, cwd);

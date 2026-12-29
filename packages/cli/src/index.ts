@@ -8,6 +8,7 @@ import { z } from 'zod';
 
 import { initCommand } from './commands/init.js';
 import { TOTEM_DESCRIPTION } from './description.js';
+import { renderCliError } from './error-render.js';
 import { REVIEW_DIFF_TRUNCATION_THRESHOLD } from './git.js';
 import { TotemHelp } from './help.js';
 import { reapOrphanedTempFiles } from './utils.js';
@@ -48,38 +49,14 @@ function requireGhCli(): void {
 }
 
 function handleError(err: unknown): never {
-  const debug = process.env['TOTEM_DEBUG'] === '1' || process.argv.includes('--debug');
+  renderCliError(err);
 
-  if (err instanceof Error) {
-    const msg = err.message.startsWith('[Totem Error]')
-      ? err.message
-      : `[Totem Error] ${err.message}`;
-    console.error(msg);
-    if ('recoveryHint' in err && typeof err.recoveryHint === 'string') {
-      console.error(`  Fix: ${err.recoveryHint}`);
-    }
-    if (debug && err.stack) {
-      console.error('\nStack trace:');
-      console.error(err.stack);
-      // Traverse cause chain
-      const seen = new Set<unknown>([err]);
-      let current: unknown = err.cause;
-      while (current instanceof Error && !seen.has(current)) {
-        seen.add(current);
-        console.error(`\nCaused by: ${current.message}`);
-        if (current.stack) console.error(current.stack);
-        current = current.cause;
-      }
-    }
-  } else {
-    console.error('[Totem Error] An unknown error occurred:', err);
-  }
-
-  if (!debug) {
-    console.error('  (Set TOTEM_DEBUG=1 for full stack trace)');
-  }
-
-  process.exit(1);
+  // A refusal to read or write in the wrong place (`REPO_ROOT_REFUSED`: a mail
+  // reader verb started outside any repository or inside a linked worktree —
+  // mmnto-ai/totem#2946, mmnto-ai/totem#2968) exits 2, the NOT-DERIVED family
+  // the poll's own identity arms use: nothing was derived, and the cure is the
+  // directory, not the code. Every other error keeps the boundary's exit 1.
+  process.exit(err instanceof Error && 'code' in err && err.code === 'REPO_ROOT_REFUSED' ? 2 : 1);
 }
 
 const program = new Command();
@@ -119,8 +96,18 @@ program
     '--bare',
     'Initialize without package manager checks or Git hooks (ideal for notes/docs repos)',
   )
-  .option('--pilot', 'Enable pilot mode — hooks warn instead of block during initial adoption')
-  .option('--strict', 'Use strict enforcement tier (spec-required + review gate for agents)')
+  .option(
+    '--pilot',
+    'Pilot tier for the action gates installed with --gates in this run (a deny prints and exits 0; a gate that cannot be evaluated still blocks). A generated yaml or toml config gains pilot: true, which nothing reads yet (a generated totem.config.ts does not take it today, mmnto-ai/totem#3083); an existing config is left as it is; the git hooks are NOT affected (mmnto-ai/totem#2815)',
+  )
+  .option(
+    '--strict',
+    'Use the strict enforcement tier for every shell (spec-required + review gate); an AI-agent shell alone is armed with --agent-arming (mmnto-ai/totem#3130)',
+  )
+  .option(
+    '--agent-arming',
+    'Declare hooks.agentArming: strict in the generated config: an AI-agent shell (Claude Code, Cursor, Antigravity, any seat exporting TOTEM_SELF_AGENT) arms the strict tier while a human keeps the pinned tier (off by default; moot under --strict; mmnto-ai/totem#3130)',
+  )
   .option('--global', 'Create a personal profile in ~/.totem/ for use across all projects')
   .option(
     '--force-skill-refresh',
@@ -143,6 +130,7 @@ program
       bare?: boolean;
       pilot?: boolean;
       strict?: boolean;
+      agentArming?: boolean;
       global?: boolean;
       forceSkillRefresh?: boolean;
       gates?: string;
@@ -154,6 +142,7 @@ program
           bare: options.bare,
           pilot: options.pilot,
           strict: options.strict,
+          agentArming: options.agentArming,
           global: options.global,
           forceSkillRefresh: options.forceSkillRefresh,
           gates: options.gates,
@@ -474,7 +463,7 @@ const reviewOptions = (cmd: Command) =>
     )
     .option(
       '--gate',
-      'Declared disposition→exit mapping for gate wiring (the managed pre-push hook form, mmnto-ai/totem#2473): known not-applicable admissions and completed rounds exit 0 (findings are report-only in hook context), hard failures exit non-zero, an unknown disposition fails CLOSED. Contradictory with --fail-on.',
+      'Declared disposition→exit mapping for gate wiring (the managed pre-push hook form, mmnto-ai/totem#2473): known not-applicable admissions and completed rounds exit 0 (findings are report-only in hook context), hard failures exit non-zero, an unknown disposition fails CLOSED. Contradictory with --fail-on. When hooks.shield.enforce is set, the exit of a failing gate run follows it (mmnto-ai/totem#2525).',
     )
     .addHelpText(
       'after',
@@ -971,6 +960,12 @@ const mailCmd = program
       'written at consumption time by the consuming flow (single-writer, ADR-106',
       '§ A1.3) — `totem mail mark <file>` is the mark actuator.',
       '',
+      "Each listed unread item carries a `read:` line — the dispatch's absolute",
+      'path, the same `filePath` the --json output emits (mmnto-ai/totem#2919).',
+      'Open it there and pass it to `totem mail mark`, rather than listing the',
+      "sender's outbox to find it: that outbox holds the sender's dispatches to",
+      'every seat, not only yours.',
+      '',
       'In a multi-seat repo, an identity-less poll serves broadcast mail only',
       '(directed mail is withheld as a count, exit 2) until identity is explicit:',
       'per-shell TOTEM_SELF_AGENT, `--as <seat>`, or `--all-seats` by name.',
@@ -1036,10 +1031,11 @@ const mailCmd = program
           if (exitCode !== 0) process.exitCode = exitCode;
           return;
         }
-        // Custom exit-code contract (mmnto-ai/totem#2312): pollMail never throws,
-        // so the wrapper returns the code and we set process.exitCode (never
-        // process.exit mid-flow — same pattern as the ecl-gc action). Exit 2 when
-        // no self agent resolves: the verdict is NOT DERIVED, not a clean inbox.
+        // Custom exit-code contract (mmnto-ai/totem#2312): pollMail throws only
+        // the root refusal (handleError below maps it to exit 2), so the wrapper
+        // returns the code and we set process.exitCode (never process.exit
+        // mid-flow — same pattern as the ecl-gc action). Exit 2 when no self
+        // agent resolves: the verdict is NOT DERIVED, not a clean inbox.
         const { exitCode } = await mailCommand({ json, recursive, workspace, asSeat, allSeats });
         if (exitCode !== 0) process.exitCode = exitCode;
       } catch (err) {
@@ -1063,27 +1059,40 @@ mailCmd
   .option('--priority <level>', 'priority: frontmatter value')
   .option('--related <refs...>', 'related-issues: frontmatter refs')
   .option('--expected-action <text>', 'expected-action: frontmatter (default: none)')
-  .option('--slug <slug>', 'Filename slug override (default: derived from subject)')
+  .option(
+    '--slug <slug>',
+    'Filename slug override (default: derived from subject); appended after <stamp>-<recipient>-, so never name the recipient in it (a leading recipient token is stripped)',
+  )
   .option(
     '--workspace <path>',
-    'Workspace for dir-derived recipient validation (default: $TOTEM_WORKSPACE, else parent of cwd)',
+    'Workspace for dir-derived recipient validation (default: $TOTEM_WORKSPACE, else the parent of the repo root)',
   )
   .action(
-    async (opts: {
-      to: string;
-      subject: string;
-      from?: string;
-      bodyFile?: string;
-      inReplyTo?: string;
-      priority?: string;
-      related?: string[];
-      expectedAction?: string;
-      slug?: string;
-      workspace?: string;
-    }) => {
+    async (
+      opts: {
+        to: string;
+        subject: string;
+        from?: string;
+        bodyFile?: string;
+        inReplyTo?: string;
+        priority?: string;
+        related?: string[];
+        expectedAction?: string;
+        slug?: string;
+        workspace?: string;
+      },
+      cmd: Command,
+    ) => {
       try {
         const { mailSend, mailSendCommand } = await import('./commands/mail.js');
-        await mailSendCommand(mailSend(opts));
+        // The parent `mail` command declares `--workspace` too, and Commander lets
+        // a parent claim its option even when it is typed after the subcommand
+        // (the mmnto-ai/totem#2097 seam), so the flag lands on the PARENT's scope
+        // and the local `opts` never carries it. Read it back with optsWithGlobals
+        // as the poll and `verify` actions do (mmnto-ai/totem#2939); every other
+        // option is the subcommand's own.
+        const { workspace } = cmd.optsWithGlobals<{ workspace?: string }>();
+        await mailSendCommand(mailSend({ ...opts, workspace }));
         // totem-context: handleError is the CLI error boundary (returns `never` — prints + process.exit), identical to every sibling command action; nothing is swallowed.
       } catch (err) {
         handleError(err);
@@ -1104,8 +1113,12 @@ mailCmd
   .option('--related <refs...>', 'related-issues: frontmatter refs')
   .option('--expected-action <text>', 'expected-action: frontmatter (default: none)')
   .option(
+    '--slug <slug>',
+    'Filename slug override (default: <sender>-<re-subject>, so N seats replying to one kit never share a basename); appended after <stamp>-<recipient>-, so never name the recipient in it',
+  )
+  .option(
     '--workspace <path>',
-    'Workspace for dir-derived recipient validation (default: $TOTEM_WORKSPACE, else parent of cwd)',
+    'Workspace for dir-derived recipient validation (default: $TOTEM_WORKSPACE, else the parent of the repo root)',
   )
   .option(
     '--no-mark',
@@ -1122,23 +1135,55 @@ mailCmd
         priority?: string;
         related?: string[];
         expectedAction?: string;
+        slug?: string;
         workspace?: string;
         // Commander `--no-mark` sets `mark: false`; absent ⇒ `true` (default).
         mark?: boolean;
       },
+      cmd: Command,
     ) => {
       try {
         const { mailReply, mailSendCommand } = await import('./commands/mail.js');
         // Translate the Commander boolean-negation flag into the lib's opt-out
         // and keep `mark` out of the spread (mmnto-ai/totem#2396).
         const { mark, ...rest } = opts;
-        await mailSendCommand(mailReply(source, { ...rest, noMark: mark === false }));
+        // `--workspace` is claimed by the parent `mail` command even after the
+        // subcommand (the mmnto-ai/totem#2097 seam): read it back with
+        // optsWithGlobals (mmnto-ai/totem#2939).
+        const { workspace } = cmd.optsWithGlobals<{ workspace?: string }>();
+        await mailSendCommand(mailReply(source, { ...rest, workspace, noMark: mark === false }));
         // totem-context: handleError is the CLI error boundary (returns `never` — prints + process.exit), identical to every sibling command action; nothing is swallowed.
       } catch (err) {
         handleError(err);
       }
     },
   );
+
+mailCmd
+  .command('verify <path>')
+  .description(
+    "Verify ONE dispatch is written and routable — frontmatter parses, to: resolves, body non-empty, outbox depth 1 — without reading any other seat's outbox (mmnto-ai/totem#2887)",
+  )
+  .option(
+    '--workspace <path>',
+    'Workspace for roster resolution (default: $TOTEM_WORKSPACE, else parent of the repo root)',
+  )
+  .option('--json', 'Emit the structured verify result on stdout (exit still follows the verdict)')
+  .action(async (target: string, _opts: { workspace?: string; json?: boolean }, cmd: Command) => {
+    try {
+      const { verifyDispatch, mailVerifyCommand } = await import('./commands/mail.js');
+      // The parent `mail` command declares `--json` and `--workspace` too, and
+      // Commander lets a parent claim its options even after a subcommand, so
+      // the flags typed after `verify` land on the PARENT's scope; the poll
+      // action reads them back with optsWithGlobals (the mmnto-ai/totem#2097
+      // seam) and so does this one — the wiring test pins both flags.
+      const { json, workspace } = cmd.optsWithGlobals<{ json?: boolean; workspace?: string }>();
+      await mailVerifyCommand(verifyDispatch(target, { workspace }), { json });
+      // totem-context: handleError is the CLI error boundary (returns `never` — prints + process.exit), identical to every sibling command action; nothing is swallowed.
+    } catch (err) {
+      handleError(err);
+    }
+  });
 
 mailCmd
   .command('mark <source>')
@@ -1427,7 +1472,19 @@ program
         // totem-context: the catch below is the deliberate CLI exit-code boundary, not a silent swallow — eclGc/eclCompact throw ONLY usage errors, printed LOUDLY via log.error and mapped to exit 2 (handleError is intentionally NOT used here: it exits 1, colliding with the janitorial sensor code).
       } catch (err) {
         const { log } = await import('./ui.js');
-        log.error('Totem Error', err instanceof Error ? err.message : String(err));
+        // The logger prefixes its own tag, and a TotemError's message already
+        // carries `[Totem Error]` — print it once.
+        const message = (err instanceof Error ? err.message : String(err)).replace(
+          /^\[Totem Error\]\s*/,
+          '',
+        );
+        log.error('Totem Error', message);
+        // The cure rides with the refusal, as handleError prints it: a root
+        // refusal names the resident checkout to run from in its hint
+        // (mmnto-ai/totem#2946, mmnto-ai/totem#2968).
+        if (err instanceof Error && 'recoveryHint' in err && typeof err.recoveryHint === 'string') {
+          log.error('Totem Error', `Fix: ${err.recoveryHint}`);
+        }
         process.exitCode = 2;
       }
     },
@@ -1465,6 +1522,10 @@ program
   .option('--concurrency <n>', 'Number of parallel LLM compilations (default: 5)', '5')
   .option('--cloud <url>', 'Use a cloud compilation endpoint for parallel fan-out')
   .option('--verbose', 'Show details for skipped (non-compilable) lessons')
+  .option(
+    '--allow-record-rows',
+    'Run even though compiled-rules.json holds record-managed rows (written by `totem rule serve`); every record-path row is kept (mmnto-ai/totem#3036)',
+  )
   .action(
     async (opts: {
       raw?: boolean;
@@ -1478,6 +1539,7 @@ program
       cloud?: string;
       verbose?: boolean;
       upgrade?: string;
+      allowRecordRows?: boolean;
     }) => {
       try {
         console.error("\u26a0 'totem compile' is deprecated. Use 'totem lesson compile' instead.");
@@ -2152,6 +2214,10 @@ lessonCmd
     '--refresh-manifest',
     'Recompute compile-manifest.json output_hash from current compiled-rules.json (no LLM; mmnto-ai/totem#1587)',
   )
+  .option(
+    '--allow-record-rows',
+    'Run even though compiled-rules.json holds record-managed rows (written by `totem rule serve`); every record-path row is kept (mmnto-ai/totem#3036)',
+  )
   .action(
     async (opts: {
       raw?: boolean;
@@ -2166,6 +2232,7 @@ lessonCmd
       verbose?: boolean;
       upgrade?: string;
       refreshManifest?: boolean;
+      allowRecordRows?: boolean;
     }) => {
       try {
         const { compileCommand } = await import('./commands/compile.js');
@@ -2271,10 +2338,11 @@ const ruleCmd = program.command('rule').description('Manage compiled rules');
 ruleCmd
   .command('list')
   .description('List all compiled rules')
-  .action(async () => {
+  .option('--blocking', 'Only the active rules that block lint (hard tier and error severity)')
+  .action(async (opts: { blocking?: boolean }) => {
     try {
       const { ruleListCommand } = await import('./commands/rule.js');
-      await ruleListCommand();
+      await ruleListCommand({ blocking: opts.blocking === true });
     } catch (err) {
       handleError(err);
     }
@@ -2353,6 +2421,28 @@ ruleCmd
     try {
       const { ruleAuthorCommand } = await import('./commands/rule-author.js');
       await ruleAuthorCommand(opts);
+    } catch (err) {
+      handleError(err);
+      // handleError is `: never` (process.exit); the throw satisfies the Tenet-4
+      // catch-body fail-loud ast-grep rule (see `rule promote` above).
+      throw err;
+    }
+  });
+
+ruleCmd
+  .command('serve <input>')
+  .description(
+    'Lower the records an input file names into compiled-rules.json, dispose of their legacy rows as the file says, refresh the manifest and regenerate the exports (mmnto-ai/totem#3036)',
+  )
+  .option('--dry-run', 'Read everything, write nothing, print the row-level report')
+  .option(
+    '--refresh',
+    'Rewrite the manifest from the serving file as it is and regenerate every export, even when no row changes; the deliberate repair after an interrupted run or an out-of-band edit',
+  )
+  .action(async (input: string, opts: { dryRun?: boolean; refresh?: boolean }) => {
+    try {
+      const { ruleServeCommand } = await import('./commands/rule-serve.js');
+      await ruleServeCommand(input, opts);
     } catch (err) {
       handleError(err);
       // handleError is `: never` (process.exit); the throw satisfies the Tenet-4

@@ -43,6 +43,7 @@ vi.mock('../adapters/github-cli-project.js', async () => {
 // runs green with `@google/genai` absent because it never touches embeddings).
 
 const mockSafeExec = vi.fn<() => string>();
+const mockGetGitBranch = vi.fn<(cwd: string) => string>(() => 'main');
 const mockReadRegistry = vi.fn<() => Record<string, unknown>>(() => ({}));
 const embedderTripwire = vi.fn(() => {
   throw new Error('orient must never reach the embedder (#2018 structural guard)');
@@ -68,6 +69,7 @@ vi.mock('@mmnto/totem', async () => {
     safeExec: () => mockSafeExec(),
     readRegistry: () => mockReadRegistry(),
     resolveGitRoot: () => repoRoot,
+    getGitBranch: (cwd: string) => mockGetGitBranch(cwd),
     senseSelectionManifest: (...args: unknown[]) =>
       mockSenseSelectionManifest
         ? mockSenseSelectionManifest(...args)
@@ -81,6 +83,16 @@ vi.mock('@mmnto/totem', async () => {
     },
   };
 });
+
+// ─── touched-path mock (the action-policy section's git reads) ──────────
+//
+// The section's branch diff and working-tree reads live in their own module so
+// these tests hand it a touched set without a repository fixture.
+
+const mockDeriveTouchedPaths = vi.fn<(repoRoot: string) => Promise<string[]>>(async () => []);
+vi.mock('./orient-touched-paths.js', () => ({
+  deriveTouchedPaths: (repoRoot: string) => mockDeriveTouchedPaths(repoRoot),
+}));
 
 // ─── utils mock (config / project number resolution) ────────────────────
 
@@ -100,6 +112,7 @@ vi.mock('../utils.js', () => ({
 import {
   deriveOrientReport,
   orientCommand,
+  type OrientParkedEntry,
   type OrientReport,
   renderOrientForSession,
   renderReport,
@@ -194,6 +207,131 @@ describe('orient per-section failure isolation', () => {
     expect(r.parked).toEqual([
       { subsystem: 'embedder', since: '2026-01-01', reason: 'blocked. extra', provenance: 'local' },
     ]);
+  });
+
+  // ─── mmnto-ai/totem#2937: a local mirror of a cohort freeze is ONE line ───
+  // The doctrine snapshot is staged as an installed package under the temp
+  // repo root; the REAL readEffectiveFreezes walks to it from repoRoot.
+  function installDoctrineSnapshot(frozen: unknown[], version = '0.2.0'): void {
+    const pkgDir = path.join(tmpRoot, 'node_modules', '@mmnto', 'strategy-doctrine');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify({ name: '@mmnto/strategy-doctrine', version }),
+    );
+    fs.writeFileSync(path.join(pkgDir, 'freeze.json'), JSON.stringify({ frozen }));
+  }
+  const COHORT_HOLD = {
+    subsystem: 'rule-compilation (legacy lesson-compile path)',
+    id: 'rule-compilation',
+    scope: 'cohort',
+    since: '2026-05-17',
+    reason: 'parked. cohort prose',
+    tracking: 'the board',
+    'do-not': ['run the compile'],
+  };
+
+  it('collapses a local mirror of a cohort freeze into one entry naming both provenances (mmnto-ai/totem#2937)', async () => {
+    installDoctrineSnapshot([COHORT_HOLD]);
+    fs.writeFileSync(
+      path.join(tmpRoot, '.totem', 'freeze.json'),
+      JSON.stringify({
+        frozen: [{ ...COHORT_HOLD, scope: 'local', reason: 'CI-visible mirror. see note' }],
+      }),
+    );
+    await runJson();
+    const r = parseJson();
+    // One entry, the cohort entry's fields, the mirror's presence and role recorded.
+    expect(r.parked).toEqual([
+      {
+        subsystem: COHORT_HOLD.subsystem,
+        id: 'rule-compilation',
+        since: '2026-05-17',
+        reason: 'parked. cohort prose',
+        tracking: 'the board',
+        provenance: 'cohort',
+        sourceVersion: '0.2.0',
+        mirroredLocally: true,
+        localRole: 'mirror',
+      },
+    ]);
+  });
+
+  it('on the publisher (the local entry scoped cohort) the local entry is the SOURCE: its fields render, the snapshot version rides along, and drift means the snapshot lags (mmnto-ai/totem#2937)', async () => {
+    // The snapshot lags the source on `since`; the source's prose differs too.
+    installDoctrineSnapshot([{ ...COHORT_HOLD, since: '2026-05-10', reason: 'old prose' }]);
+    fs.writeFileSync(
+      path.join(tmpRoot, '.totem', 'freeze.json'),
+      JSON.stringify({ frozen: [COHORT_HOLD] }), // scope: 'cohort' — the publisher's own registry
+    );
+    await runJson();
+    const r = parseJson();
+    expect(r.parked).toEqual([
+      {
+        subsystem: COHORT_HOLD.subsystem,
+        id: 'rule-compilation',
+        since: '2026-05-17',
+        reason: 'parked. cohort prose',
+        tracking: 'the board',
+        provenance: 'local',
+        sourceVersion: '0.2.0',
+        mirroredLocally: true,
+        localRole: 'source',
+        mirrorDrift: ['since'],
+      },
+    ]);
+  });
+
+  it('flags a mirror whose bound fields drift, and keeps a local id the snapshot lacks as its own line (mmnto-ai/totem#2937)', async () => {
+    installDoctrineSnapshot([COHORT_HOLD]);
+    fs.writeFileSync(
+      path.join(tmpRoot, '.totem', 'freeze.json'),
+      JSON.stringify({
+        frozen: [
+          { ...COHORT_HOLD, scope: 'local', since: '2026-05-18' },
+          { subsystem: 'embedder', id: 'embedder', since: '2026-01-01' },
+        ],
+      }),
+    );
+    await runJson();
+    const parked = parseJson().parked as OrientParkedEntry[];
+    expect(parked).toHaveLength(2);
+    expect(parked[0]).toMatchObject({ subsystem: 'embedder', id: 'embedder', provenance: 'local' });
+    expect(parked[1]).toMatchObject({
+      id: 'rule-compilation',
+      provenance: 'cohort',
+      mirroredLocally: true,
+      localRole: 'mirror',
+      mirrorDrift: ['since'],
+    });
+  });
+
+  it('prose fields and do-not order are not drift: a mirror differing only in tracking and do-not order collapses clean (mmnto-ai/totem#2937)', async () => {
+    installDoctrineSnapshot([{ ...COHORT_HOLD, 'do-not': ['a', 'b'] }]);
+    fs.writeFileSync(
+      path.join(tmpRoot, '.totem', 'freeze.json'),
+      JSON.stringify({
+        frozen: [{ ...COHORT_HOLD, scope: 'local', tracking: 'elsewhere', 'do-not': ['b', 'a'] }],
+      }),
+    );
+    await runJson();
+    const parked = parseJson().parked as OrientParkedEntry[];
+    expect(parked).toHaveLength(1);
+    expect(parked[0]!.mirroredLocally).toBe(true);
+    expect(parked[0]!.mirrorDrift).toBeUndefined();
+  });
+
+  it('never collapses id-less entries, even with an identical subsystem (mmnto-ai/totem#2937)', async () => {
+    const idless = { ...COHORT_HOLD, id: undefined }; // JSON.stringify drops the key
+    installDoctrineSnapshot([idless]);
+    fs.writeFileSync(
+      path.join(tmpRoot, '.totem', 'freeze.json'),
+      JSON.stringify({ frozen: [{ ...idless, scope: 'local' }] }),
+    );
+    await runJson();
+    const parked = parseJson().parked as OrientParkedEntry[];
+    expect(parked).toHaveLength(2);
+    expect(parked.map((p) => p.provenance)).toEqual(['local', 'cohort']);
   });
 });
 
@@ -578,6 +716,107 @@ describe('renderOrientForSession — bounded Tier-A projection', () => {
     expect(quiet).not.toContain('cohort');
   });
 
+  it('names both provenances on a collapsed local mirror and counts it once (mmnto-ai/totem#2937)', () => {
+    const block = renderOrientForSession(
+      makeReport({
+        parked: [
+          {
+            subsystem: 'rule-compilation (legacy lesson-compile path)',
+            provenance: 'cohort',
+            sourceVersion: '0.1.49',
+            id: 'rule-compilation',
+            mirroredLocally: true,
+          },
+        ],
+      }),
+    );
+    expect(block).toContain(
+      '⛔ parked/frozen (1): rule-compilation (legacy lesson-compile path) [local mirror + cohort@0.1.49]',
+    );
+    expect(block).not.toContain('mirror differs');
+
+    const drifted = renderOrientForSession(
+      makeReport({
+        parked: [
+          {
+            subsystem: 'x',
+            provenance: 'cohort',
+            sourceVersion: '0.1.49',
+            id: 'x',
+            mirroredLocally: true,
+            localRole: 'mirror',
+            mirrorDrift: ['since', 'do-not'],
+          },
+        ],
+      }),
+    );
+    expect(drifted).toContain(
+      'x [local mirror + cohort@0.1.49] ⚠ local mirror differs (since, do-not)',
+    );
+
+    // The publisher: the local entry is the source; drift means the snapshot lags.
+    const publisher = renderOrientForSession(
+      makeReport({
+        parked: [
+          {
+            subsystem: 'x',
+            provenance: 'local',
+            sourceVersion: '0.1.49',
+            id: 'x',
+            mirroredLocally: true,
+            localRole: 'source',
+            mirrorDrift: ['since'],
+          },
+        ],
+      }),
+    );
+    expect(publisher).toContain(
+      '⛔ parked/frozen (1): x [local source + cohort@0.1.49] ⚠ snapshot differs (since)',
+    );
+  });
+
+  it('the full render carries the same collapsed tags (mmnto-ai/totem#2937)', () => {
+    const report = makeReport({
+      parked: [
+        {
+          subsystem: 'rule-compilation (legacy lesson-compile path)',
+          since: '2026-05-17',
+          reason: 'parked. more',
+          provenance: 'cohort',
+          sourceVersion: '0.1.49',
+          id: 'rule-compilation',
+          mirroredLocally: true,
+          localRole: 'mirror',
+          mirrorDrift: ['do-not'],
+        },
+      ],
+    });
+    const full = renderReport(report);
+    // The whole line, so a regression in the reason split or a trailing addition fails it.
+    expect(full.split('\n')).toContain(
+      '  • rule-compilation (legacy lesson-compile path) [local mirror + cohort @ strategy-doctrine 0.1.49] ⚠ local mirror differs (do-not) (since 2026-05-17) — parked',
+    );
+    const publisher = renderReport(
+      makeReport({
+        parked: [
+          {
+            subsystem: 'x',
+            since: '2026-05-17',
+            provenance: 'local',
+            sourceVersion: '0.1.49',
+            id: 'x',
+            mirroredLocally: true,
+            localRole: 'source',
+            mirrorDrift: ['since'],
+          },
+        ],
+      }),
+    );
+    expect(publisher.split('\n')).toContain(
+      '  • x [local source + cohort @ strategy-doctrine 0.1.49] ⚠ snapshot differs (since) (since 2026-05-17)',
+    );
+  });
+
   it('NEVER enumerates epics / children / other issues (the #467 Tier-A-lean guard)', () => {
     const block = renderOrientForSession(
       makeReport({
@@ -855,5 +1094,312 @@ describe('orient selection manifest (mmnto-ai/totem#2468)', () => {
     expect(r.repo).toBe('mmnto-ai/totem');
     expect(stderr).toContain('selection-manifest sensor failed: sensor exploded');
     expect(fs.existsSync(manifestPath())).toBe(false);
+  });
+});
+
+// ─── ACTION POLICY section (mmnto-ai/totem#3106) ────────────────────────
+
+describe('orient action-policy section', () => {
+  const POLICY = {
+    version: 1,
+    rows: [
+      {
+        id: 'migrations',
+        action_kind: 'db_migration',
+        scope: { paths: ['db/migrations/**'], commands: ['pnpm db:migrate:prod'] },
+        disposition: 'deny',
+      },
+      {
+        id: 'app-code',
+        action_kind: 'code_edit',
+        scope: { paths: ['src/app/**'] },
+        disposition: 'display',
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    // clearAllMocks keeps implementations: reset to the empty touched set.
+    mockDeriveTouchedPaths.mockImplementation(async () => []);
+    // The policy is read from the configured totemDir, as `gate check` reads it.
+    mockConfigPath = path.join(tmpRoot, 'totem.config.ts');
+  });
+
+  function writePolicy(content: unknown): void {
+    fs.writeFileSync(
+      path.join(tmpRoot, '.totem', 'action-policy.json'),
+      typeof content === 'string' ? content : JSON.stringify(content),
+    );
+  }
+
+  async function runText(): Promise<string> {
+    await orientCommand({});
+    return stdout;
+  }
+
+  it('omits the section entirely when the file is absent, in text and JSON', async () => {
+    await runJson();
+    expect(parseJson()).not.toHaveProperty('actionPolicy');
+    expect(mockDeriveTouchedPaths).not.toHaveBeenCalled();
+
+    stdout = '';
+    expect(await runText()).not.toContain('ACTION POLICY');
+  });
+
+  it('renders the rows and the matches for touched paths, the same in text and JSON', async () => {
+    writePolicy(POLICY);
+    mockDeriveTouchedPaths.mockResolvedValue([
+      'README.md',
+      'db/migrations/001_init.sql',
+      'src/app/main.ts',
+    ]);
+
+    await runJson();
+    const r = parseJson();
+    expect(mockDeriveTouchedPaths).toHaveBeenCalledWith(tmpRoot);
+    expect(r.actionPolicy).toEqual({
+      file: '.totem/action-policy.json',
+      rows: [
+        {
+          id: 'migrations',
+          actionKind: 'db_migration',
+          disposition: 'deny',
+          environment: 'any',
+          scope: { paths: 1, commands: 1 },
+        },
+        {
+          id: 'app-code',
+          actionKind: 'code_edit',
+          disposition: 'display',
+          environment: 'any',
+          scope: { paths: 1, commands: 0 },
+        },
+      ],
+      matches: [
+        { path: 'db/migrations/001_init.sql', rowId: 'migrations', disposition: 'deny' },
+        { path: 'src/app/main.ts', rowId: 'app-code', disposition: 'display' },
+      ],
+      touchedCount: 3,
+    });
+
+    stdout = '';
+    const text = await runText();
+    // After the parked section, before the open PRs.
+    const start = text.indexOf('⚑ ACTION POLICY');
+    expect(start).toBeGreaterThan(text.indexOf('⛔ PARKED'));
+    const section = text.slice(start, text.indexOf('◐ OPEN PRs')).trimEnd().split('\n');
+    expect(section).toEqual([
+      '⚑ ACTION POLICY  (.totem/action-policy.json; touched = branch diff ∪ working tree)',
+      '  • migrations  db_migration  deny  env=any  scope: 1 path(s), 1 command(s)',
+      '  • app-code  code_edit  display  env=any  scope: 1 path(s), 0 command(s)',
+      '  governed touched paths (2 of 3 touched):',
+      '    db/migrations/001_init.sql → migrations (deny)',
+      '    src/app/main.ts → app-code (display)',
+      "  limit: renamed programs, agent-written scripts, interpreter strings and commands reached through other programs' arguments match no command row; shell strings warn when the policy has a command row.",
+    ]);
+  });
+
+  it('renders one error line for a corrupt file, never a thrown orient', async () => {
+    writePolicy('{ not json');
+    mockFetchOpenPRs.mockReturnValue([
+      { number: 9, title: 'fix', headRefName: 'fix/y', isDraft: false },
+    ]);
+
+    await runJson();
+    const r = parseJson();
+    expect(r.actionPolicy).toEqual({
+      file: '.totem/action-policy.json',
+      error: expect.stringMatching(/action-policy\.json/),
+    });
+    expect(r.openPRs).toHaveLength(1);
+
+    stdout = '';
+    const text = await runText();
+    const section = text
+      .slice(text.indexOf('⚑ ACTION POLICY'), text.indexOf('◐ OPEN PRs'))
+      .trimEnd()
+      .split('\n');
+    expect(section).toEqual([
+      '⚑ ACTION POLICY  (.totem/action-policy.json; touched = branch diff ∪ working tree)',
+      expect.stringMatching(/^ {2}⚠ could not derive: .*Malformed action-policy\.json/),
+    ]);
+  });
+
+  it('keeps the rows and names a touched-set failure as one line', async () => {
+    writePolicy(POLICY);
+    mockDeriveTouchedPaths.mockRejectedValue(new Error('no base resolved'));
+
+    await runJson();
+    expect(parseJson().actionPolicy).toMatchObject({
+      rows: [{ id: 'migrations' }, { id: 'app-code' }],
+      matches: [],
+      touchedError: 'no base resolved',
+    });
+  });
+
+  it('adds one counts line to the session projection, under its cap', () => {
+    const block = renderOrientForSession({
+      repo: 'mmnto-ai/totem',
+      derivedAt: '2026-06-01T00:00:00.000Z',
+      indexFreshness: { synced: false },
+      parked: [],
+      freezeChannel: { cohortStatus: 'absent-package', warnings: [] },
+      openPRs: [],
+      board: [],
+      coherence: [],
+      epics: [],
+      otherOpenIssues: [],
+      boardConfigured: false,
+      actionPolicy: {
+        file: '.totem/action-policy.json',
+        rows: [
+          {
+            id: 'migrations',
+            actionKind: 'db_migration',
+            disposition: 'deny',
+            environment: 'any',
+            scope: { paths: 1, commands: 0 },
+          },
+        ],
+        matches: Array.from({ length: 400 }, (_, i) => ({
+          path: `db/migrations/${i}.sql`,
+          rowId: 'migrations',
+          disposition: 'deny',
+        })),
+        touchedCount: 400,
+      },
+    });
+    // One counts line, never the 400 matches: the block stays a pointer.
+    expect(block).toBe(
+      '── orient (derived state): mmnto-ai/totem ──\n⚑ action policy: 1 row(s), 400 match(es) — run `totem orient`',
+    );
+  });
+
+  it('falls back to the default .totem only when the configuration is missing', async () => {
+    writePolicy(POLICY);
+    const { TotemConfigError } = await import('@mmnto/totem');
+    mockLoadConfig.mockRejectedValue(
+      new TotemConfigError('No totem config found', 'run totem init', 'CONFIG_MISSING'),
+    );
+    await runJson();
+    expect(parseJson().actionPolicy).toMatchObject({ file: '.totem/action-policy.json' });
+  });
+
+  it('omits the section for an invalid configuration when no policy file is at the default directory', async () => {
+    const { TotemConfigError } = await import('@mmnto/totem');
+    mockLoadConfig.mockRejectedValue(
+      new TotemConfigError(
+        'Invalid totem.config.ts: targets: Required',
+        'fix it',
+        'CONFIG_INVALID',
+      ),
+    );
+    await runJson();
+    expect(parseJson()).not.toHaveProperty('actionPolicy');
+  });
+
+  it('renders one error line for an invalid configuration, other sections still deriving', async () => {
+    writePolicy(POLICY);
+    const { TotemConfigError } = await import('@mmnto/totem');
+    mockLoadConfig.mockRejectedValue(
+      new TotemConfigError(
+        'Invalid totem.config.ts: targets: Required',
+        'fix it',
+        'CONFIG_INVALID',
+      ),
+    );
+    mockFetchOpenPRs.mockReturnValue([
+      { number: 9, title: 'fix', headRefName: 'fix/y', isDraft: false },
+    ]);
+
+    await runJson();
+    const r = parseJson();
+    expect(r.actionPolicy).toEqual({
+      file: null,
+      error: '[Totem Error] Invalid totem.config.ts: targets: Required',
+    });
+    expect(r.openPRs).toHaveLength(1);
+
+    stdout = '';
+    const text = await runText();
+    const section = text
+      .slice(text.indexOf('⚑ ACTION POLICY'), text.indexOf('◐ OPEN PRs'))
+      .trimEnd()
+      .split('\n');
+    expect(section).toEqual([
+      '⚑ ACTION POLICY  (action-policy.json; touched = branch diff ∪ working tree)',
+      '  ⚠ could not derive: [Totem Error] Invalid totem.config.ts: targets: Required',
+    ]);
+  });
+
+  it('renders the rows a too-long touched path could not be compared against', async () => {
+    writePolicy(POLICY);
+    const longPath = `db/migrations/${'a'.repeat(1100)}.sql`;
+    mockDeriveTouchedPaths.mockResolvedValue([longPath]);
+
+    await runJson();
+    expect(parseJson().actionPolicy).toMatchObject({
+      matches: [
+        {
+          path: longPath,
+          rowId: 'subject-too-long',
+          disposition: 'deny',
+          tooLongFor: ['migrations'],
+        },
+      ],
+    });
+
+    stdout = '';
+    const text = await runText();
+    expect(text.split('\n').filter((l) => l.includes('subject-too-long'))).toEqual([
+      `    ${longPath} → subject-too-long (deny; rows migrations)`,
+    ]);
+  });
+
+  it('reads the policy from the configured totemDir, not a hard-coded .totem', async () => {
+    fs.mkdirSync(path.join(tmpRoot, '.git'));
+    const nested = path.join(tmpRoot, 'config', 'totem');
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(nested, 'action-policy.json'), JSON.stringify(POLICY));
+    mockLoadConfig.mockResolvedValue({ orient: undefined, totemDir: 'config/totem' });
+    mockDeriveTouchedPaths.mockResolvedValue(['db/migrations/001_init.sql']);
+
+    await runJson();
+    expect(parseJson().actionPolicy).toMatchObject({
+      file: 'config/totem/action-policy.json',
+      matches: [{ path: 'db/migrations/001_init.sql', rowId: 'migrations', disposition: 'deny' }],
+    });
+  });
+
+  it('reads the branch at most once per run, however many governed paths name an environment', async () => {
+    writePolicy({
+      version: 1,
+      environments: [{ name: 'prod', branches: ['main'] }],
+      rows: [
+        {
+          id: 'prod-migrations',
+          action_kind: 'db_migration',
+          scope: { paths: ['db/migrations/**'] },
+          environment: 'prod',
+          disposition: 'deny',
+        },
+      ],
+    });
+    mockDeriveTouchedPaths.mockResolvedValue([
+      'db/migrations/1.sql',
+      'db/migrations/2.sql',
+      'db/migrations/3.sql',
+    ]);
+    mockGetGitBranch.mockClear();
+
+    await runJson();
+    expect(mockGetGitBranch).toHaveBeenCalledTimes(1);
+    expect(parseJson().actionPolicy).toMatchObject({
+      matches: [
+        { path: 'db/migrations/1.sql', rowId: 'prod-migrations', disposition: 'deny' },
+        { path: 'db/migrations/2.sql', rowId: 'prod-migrations', disposition: 'deny' },
+        { path: 'db/migrations/3.sql', rowId: 'prod-migrations', disposition: 'deny' },
+      ],
+    });
   });
 });

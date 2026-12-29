@@ -20,20 +20,26 @@ import {
 
 import { cleanTmpDir } from '../test-utils.js';
 import {
+  AGENT_SHELL_MARKERS,
   buildHookContent,
   buildPostCheckoutHookContent,
   buildPreCommitHook,
   buildPrePushHook,
   buildResolveBlock,
   checkHooksInstalled,
+  commonRepositoryIsBare,
   declaredHookTier,
-  detectTotemPrefix,
+  envForAnotherWorktree,
   generateHookHelpers,
   getFallbackCommand,
   installGitHook,
   installHooksNonInteractive,
   isAttestedTrailer,
+  isLinkedWorktree,
   isTotemOwnedWithAttestedTrailer,
+  parseWorktreeRoots,
+  sharedHooksJudgment,
+  sharedHooksOwnedByMainWorktree,
   TOTEM_CHECKOUT_END,
   TOTEM_CHECKOUT_MARKER,
   TOTEM_HOOK_END,
@@ -49,9 +55,13 @@ import { SPEC_REQUIRED_SECTIONS, SPEC_SYSTEM_PROMPT } from './spec-templates.js'
 // The default render options every pre-#2692 positional call implied
 // (mmnto-ai/totem#2692 C2 — the builders take a REQUIRED options object now, so
 // each site states the tier/totemDir/fallbackCmd it always assumed). Spread and
-// override the one field a case actually varies.
+// override the one field a case actually varies. `agentArming: 'strict'` keeps
+// every pre-#3130 suite's premise — a marker in the shell arms the strict arm on
+// a standard-tier hook — now that the arming is a rendered key (the schema's
+// default is 'off'; the arming suites below render 'off' explicitly).
 const RENDER = {
   tier: 'standard' as const,
+  agentArming: 'strict' as const,
   totemDir: '.totem',
   fallbackCmd: 'pnpm dlx @mmnto/cli',
 };
@@ -231,54 +241,6 @@ describe('the anchored-evidence fixtures parse as real run artifacts (mmnto-ai/t
     );
     expect(parsed.admission?.runMetadata?.promptSource).toBe(PROMPT_SOURCE_OVERRIDE);
     expect(parsed.output.content).toBe(DOCUMENT_DRAFT);
-  });
-});
-
-describe('detectTotemPrefix', () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-detect-'));
-  });
-
-  afterEach(() => {
-    cleanTmpDir(tmpDir);
-  });
-
-  it('returns pnpm exec when pnpm-lock.yaml exists', () => {
-    fs.writeFileSync(path.join(tmpDir, 'pnpm-lock.yaml'), '');
-    expect(detectTotemPrefix(tmpDir)).toBe('pnpm exec totem');
-  });
-
-  it('returns yarn when yarn.lock exists', () => {
-    fs.writeFileSync(path.join(tmpDir, 'yarn.lock'), '');
-    expect(detectTotemPrefix(tmpDir)).toBe('yarn totem');
-  });
-
-  it('returns bunx when bun.lockb exists (legacy)', () => {
-    fs.writeFileSync(path.join(tmpDir, 'bun.lockb'), '');
-    expect(detectTotemPrefix(tmpDir)).toBe('bunx totem');
-  });
-
-  it('returns bunx when bun.lock exists (Bun >= 1.2)', () => {
-    fs.writeFileSync(path.join(tmpDir, 'bun.lock'), '');
-    expect(detectTotemPrefix(tmpDir)).toBe('bunx totem');
-  });
-
-  it('falls back to npx when no lockfile exists', () => {
-    expect(detectTotemPrefix(tmpDir)).toBe('npx totem');
-  });
-
-  it('prefers pnpm over bun when both lockfiles exist', () => {
-    fs.writeFileSync(path.join(tmpDir, 'pnpm-lock.yaml'), '');
-    fs.writeFileSync(path.join(tmpDir, 'bun.lock'), '');
-    expect(detectTotemPrefix(tmpDir)).toBe('pnpm exec totem');
-  });
-
-  it('prefers yarn over bun when both lockfiles exist', () => {
-    fs.writeFileSync(path.join(tmpDir, 'yarn.lock'), '');
-    fs.writeFileSync(path.join(tmpDir, 'bun.lockb'), '');
-    expect(detectTotemPrefix(tmpDir)).toBe('yarn totem');
   });
 });
 
@@ -1710,9 +1672,596 @@ describe('installHooksNonInteractive', () => {
     cleanTmpDir(tmpDir);
   });
 
+  /** The render a CONFIG-LESS repo resolves at `tier`: the arming at its default
+   *  (mmnto-ai/totem#3130) whatever RENDER says, the fallback from the fixture. */
+  const configless = (tier: 'strict' | 'standard') => ({
+    ...RENDER,
+    tier,
+    agentArming: 'off' as const,
+    fallbackCmd: getFallbackCommand(tmpDir),
+  });
+
   it('returns null when not a git repo', async () => {
     const result = await installHooksNonInteractive(tmpDir);
     expect(result).toBeNull();
+  });
+
+  // ── A linked worktree never writes the SHARED hooks without --force (mmnto-ai/totem#3122) ──
+  //
+  // Every worktree of a repository runs the one hooks dir under the common git dir, so
+  // an install from a worktree on an older branch silently reverts the main worktree's
+  // hooks. The main worktree owns them; `--force` is the one way to write from a worktree.
+
+  function initRepoWithWorktree(root: string): { main: string; linked: string } {
+    const main = path.join(root, 'main');
+    fs.mkdirSync(main, { recursive: true });
+    const git = (args: string[], cwd: string) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+        cwd,
+        stdio: 'ignore',
+      });
+    git(['init', '-q'], main);
+    fs.writeFileSync(path.join(main, 'README.md'), 'x\n');
+    git(['add', 'README.md'], main);
+    git(['commit', '-q', '-m', 'init'], main);
+    const linked = path.join(root, 'linked');
+    git(['worktree', 'add', '-q', '-b', 'topic', linked], main);
+    return { main, linked };
+  }
+
+  it('isLinkedWorktree: false for the main worktree, true for a linked one, and the offline fallback reads the pointer target for a commondir', () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    expect(isLinkedWorktree(main)).toBe(false);
+    expect(isLinkedWorktree(linked)).toBe(true);
+
+    // A `gitdir:` pointer git cannot resolve exercises the offline fallback: no
+    // `commondir` at the target is the submodule shape (not linked); one present is
+    // a linked worktree.
+    const sub = path.join(tmpDir, 'sub');
+    const subGitDir = path.join(tmpDir, 'sub-gitdir');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.mkdirSync(subGitDir, { recursive: true });
+    fs.writeFileSync(path.join(sub, '.git'), `gitdir: ${subGitDir}\n`);
+    expect(isLinkedWorktree(sub)).toBe(false);
+    fs.writeFileSync(path.join(subGitDir, 'commondir'), '../..\n');
+    expect(isLinkedWorktree(sub)).toBe(true);
+  });
+
+  it('commonRepositoryIsBare falls back to the two config files when git cannot answer', () => {
+    // A `gitdir:` pointer git cannot resolve (no HEAD or objects at the target), whose
+    // `commondir` names a directory under our control: every read below is the fallback.
+    const root = path.join(tmpDir, 'fb');
+    const gitDir = path.join(tmpDir, 'fb-gitdir');
+    const common = path.join(gitDir, 'common');
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(common, { recursive: true });
+    fs.writeFileSync(path.join(root, '.git'), `gitdir: ${gitDir}\n`);
+    fs.writeFileSync(path.join(gitDir, 'commondir'), 'common\n');
+    expect(isLinkedWorktree(root)).toBe(true);
+    expect(commonRepositoryIsBare(root)).toBe(false);
+    fs.writeFileSync(path.join(common, 'config'), '[core]\n\tbare = false\n');
+    expect(commonRepositoryIsBare(root)).toBe(false);
+    // The flag in the other file, in another spelling git accepts.
+    fs.writeFileSync(path.join(common, 'config.worktree'), '[core]\n\tbare = on\n');
+    // git reads config.worktree only when `config` turns the extension on; so does
+    // the fallback, else a stale flag there would bypass the guard.
+    expect(commonRepositoryIsBare(root)).toBe(false);
+    fs.writeFileSync(
+      path.join(common, 'config'),
+      '[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n',
+    );
+    expect(commonRepositoryIsBare(root)).toBe(true);
+
+    // The read is section-aware and value-aware, as git's own is: a quoted value and
+    // a trailing comment count, a `bare = true` under another section does not.
+    fs.rmSync(path.join(common, 'config.worktree'));
+    fs.writeFileSync(path.join(common, 'config'), '[core]\n\tbare = "true"\n');
+    expect(commonRepositoryIsBare(root)).toBe(true);
+    fs.writeFileSync(path.join(common, 'config'), '[core]\n\tbare = true # bare clone\n');
+    expect(commonRepositoryIsBare(root)).toBe(true);
+    fs.writeFileSync(
+      path.join(common, 'config'),
+      '[core]\n\tbare = false\n[remote "stray"]\n\tbare = true\n',
+    );
+    expect(commonRepositoryIsBare(root)).toBe(false);
+  });
+
+  it("a hooks dir named with a leading `..` inside the worktree is the worktree's own, not a parent path", async () => {
+    const { linked } = initRepoWithWorktree(tmpDir);
+    // `path.relative` yields `..hooks` for this directory; only `..` as a SEGMENT
+    // means outside.
+    execFileSync('git', ['-C', linked, 'config', 'core.hooksPath', '..hooks'], { stdio: 'ignore' });
+    const result = await installHooksNonInteractive(linked);
+    expect(result).not.toBeNull();
+    expect(fs.existsSync(path.join(linked, '..hooks', 'pre-push'))).toBe(true);
+  });
+
+  it('a hooks dir inside the worktree that is a symlink to the shared hooks dir is shared: the install skips', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    const sharedHooksDir = path.join(main, '.git', 'hooks');
+    fs.mkdirSync(sharedHooksDir, { recursive: true });
+    // A relative core.hooksPath reads as per-worktree, but the directory it names is
+    // a link to the hooks every worktree runs: the real location decides.
+    fs.symlinkSync(sharedHooksDir, path.join(linked, '.githooks'), 'junction');
+    execFileSync('git', ['-C', main, 'config', 'core.hooksPath', '.githooks'], { stdio: 'ignore' });
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = await installHooksNonInteractive(linked);
+      expect(result).toBeNull();
+      expect(fs.existsSync(path.join(sharedHooksDir, 'pre-push'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('an absolute core.hooksPath in the shared config is shared wherever it lies: the install skips even when it points inside this worktree', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    // Every worktree runs this directory by the shared config, so one worktree writing
+    // it is the same hazard as writing the common hooks dir.
+    const insideLinked = path.join(linked, 'hooks-for-everyone');
+    execFileSync('git', ['-C', main, 'config', 'core.hooksPath', insideLinked], {
+      stdio: 'ignore',
+    });
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await installHooksNonInteractive(linked)).toBeNull();
+      expect(fs.existsSync(path.join(insideLinked, 'pre-push'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("a core.hooksPath set in the worktree's own config.worktree is per-worktree wherever it lies: the install writes", async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    for (const args of [
+      ['config', 'core.repositoryformatversion', '1'],
+      ['config', 'extensions.worktreeConfig', 'true'],
+    ]) {
+      execFileSync('git', ['-C', main, ...args], { stdio: 'ignore' });
+    }
+    const outside = path.join(tmpDir, 'wt-hooks-outside');
+    execFileSync('git', ['-C', linked, 'config', '--worktree', 'core.hooksPath', outside], {
+      stdio: 'ignore',
+    });
+    const result = await installHooksNonInteractive(linked);
+    expect(result).not.toBeNull();
+    expect(fs.existsSync(path.join(outside, 'pre-push'))).toBe(true);
+  });
+
+  it('a linked worktree skips the shared hooks without --force, says why, and writes them with --force', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    const sharedHooksDir = path.join(main, '.git', 'hooks');
+    fs.mkdirSync(sharedHooksDir, { recursive: true });
+    const managed = () =>
+      fs.readdirSync(sharedHooksDir).filter((file) => !file.endsWith('.sample'));
+    const before = managed();
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((message: unknown) => {
+      lines.push(String(message));
+    });
+    try {
+      const result = await installHooksNonInteractive(linked);
+      expect(result).toBeNull();
+      expect(managed()).toEqual(before);
+      expect(
+        lines.some((line) => line.includes('linked worktree') && line.includes('--force')),
+      ).toBe(true);
+
+      const forced = await installHooksNonInteractive(linked, true);
+      expect(forced).not.toBeNull();
+      expect(forced!.prePush).toBe('installed');
+      expect(fs.readFileSync(path.join(sharedHooksDir, 'pre-push'), 'utf-8')).toContain(
+        TOTEM_PREPUSH_MARKER,
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a worktree of a BARE repository writes the shared hooks without --force: nothing else owns them', async () => {
+    const { main } = initRepoWithWorktree(tmpDir);
+    const bare = path.join(tmpDir, 'repo.git');
+    execFileSync('git', ['clone', '-q', '--bare', main, bare], { stdio: 'ignore' });
+    const checkout = path.join(tmpDir, 'bare-wt');
+    execFileSync('git', ['-C', bare, 'worktree', 'add', '-q', checkout, 'HEAD'], {
+      stdio: 'ignore',
+    });
+
+    expect(isLinkedWorktree(checkout)).toBe(true);
+    expect(commonRepositoryIsBare(checkout)).toBe(true);
+    expect(commonRepositoryIsBare(main)).toBe(false);
+
+    const result = await installHooksNonInteractive(checkout);
+
+    expect(result).not.toBeNull();
+    expect(result!.prePush).toBe('installed');
+    expect(fs.readFileSync(path.join(bare, 'hooks', 'pre-push'), 'utf-8')).toContain(
+      TOTEM_PREPUSH_MARKER,
+    );
+  });
+
+  it('a linked worktree with a relative core.hooksPath writes: that hooks dir is per-worktree, not shared', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    // githooks(5): a relative core.hooksPath is taken from the worktree where the hook
+    // runs, so every worktree has its own directory and nothing is shared to protect.
+    execFileSync('git', ['-C', main, 'config', 'core.hooksPath', '.githooks'], {
+      stdio: 'ignore',
+    });
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((message: unknown) => {
+      lines.push(String(message));
+    });
+    try {
+      const result = await installHooksNonInteractive(linked);
+      expect(result).not.toBeNull();
+      expect(result!.prePush).toBe('installed');
+      expect(fs.existsSync(path.join(linked, '.githooks', 'pre-push'))).toBe(true);
+      expect(fs.existsSync(path.join(main, '.githooks', 'pre-push'))).toBe(false);
+      expect(lines.some((line) => line.includes('linked worktree'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a relative core.hooksPath that sibling worktrees resolve to one directory is shared: the install skips, --force writes', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    // `../hooks` is relative, and git takes it from each worktree's root, but `main`
+    // and `linked` are siblings, so both run the same directory: the test is what
+    // the OTHER worktree resolves, not the value's shape (the bots' round 3).
+    execFileSync('git', ['-C', main, 'config', 'core.hooksPath', '../hooks'], {
+      stdio: 'ignore',
+    });
+    const sharedDir = path.resolve(main, '..', 'hooks');
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((message: unknown) => {
+      lines.push(String(message));
+    });
+    try {
+      expect(await installHooksNonInteractive(linked)).toBeNull();
+      expect(fs.existsSync(path.join(sharedDir, 'pre-push'))).toBe(false);
+      expect(
+        lines.some((line) => line.includes('linked worktree') && line.includes('--force')),
+      ).toBe(true);
+
+      const forced = await installHooksNonInteractive(linked, true);
+      expect(forced).not.toBeNull();
+      expect(fs.readFileSync(path.join(sharedDir, 'pre-push'), 'utf-8')).toContain(
+        TOTEM_PREPUSH_MARKER,
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reads the other worktrees with git location variables scrubbed, as a hook run from a linked worktree exports GIT_DIR', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    for (const args of [
+      ['config', 'core.repositoryformatversion', '1'],
+      ['config', 'extensions.worktreeConfig', 'true'],
+    ]) {
+      execFileSync('git', ['-C', main, ...args], { stdio: 'ignore' });
+    }
+    // git exports GIT_DIR into every hook it runs; from a linked worktree that is the
+    // worktree's own gitdir, and the pre-push runs `doctor --strict`, which reads this
+    // predicate. Without the scrub, main's `rev-parse` answers for the LINKED worktree
+    // (the round-3 leg's F1). The env is set only around the install, never around the
+    // git calls that set the scene.
+    const linkedGitDir = execFileSync('git', ['-C', linked, 'rev-parse', '--absolute-git-dir'], {
+      encoding: 'utf-8',
+    }).trim();
+    const asHook = async <T>(run: () => Promise<T>): Promise<T> => {
+      const previous = process.env.GIT_DIR;
+      process.env.GIT_DIR = linkedGitDir;
+      try {
+        return await run();
+      } finally {
+        if (previous === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = previous;
+      }
+    };
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // Only this worktree runs `outside`: written, GIT_DIR or not.
+      const outside = path.join(tmpDir, 'wt-hooks-outside');
+      execFileSync('git', ['-C', linked, 'config', '--worktree', 'core.hooksPath', outside], {
+        stdio: 'ignore',
+      });
+      expect(await asHook(() => installHooksNonInteractive(linked))).not.toBeNull();
+      expect(fs.existsSync(path.join(outside, 'pre-push'))).toBe(true);
+
+      // The converse: the shared config gives every worktree a relative `.githooks`,
+      // and main overrides its own to the directory INSIDE this worktree, so main runs
+      // this worktree's `.githooks` and the install from here skips it.
+      execFileSync('git', ['-C', linked, 'config', '--worktree', '--unset', 'core.hooksPath'], {
+        stdio: 'ignore',
+      });
+      execFileSync('git', ['-C', main, 'config', 'core.hooksPath', '.githooks'], {
+        stdio: 'ignore',
+      });
+      const insideLinked = path.join(linked, '.githooks');
+      execFileSync('git', ['-C', main, 'config', '--worktree', 'core.hooksPath', insideLinked], {
+        stdio: 'ignore',
+      });
+      expect(await asHook(() => installHooksNonInteractive(linked))).toBeNull();
+      expect(fs.existsSync(path.join(insideLinked, 'pre-push'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a worktree of a BARE repository still writes in hook context: the bare read in the common dir carries the scrubbed env too', async () => {
+    const { main } = initRepoWithWorktree(tmpDir);
+    const bare = path.join(tmpDir, 'repo.git');
+    execFileSync('git', ['clone', '-q', '--bare', main, bare], { stdio: 'ignore' });
+    const checkout = path.join(tmpDir, 'bare-wt');
+    execFileSync('git', ['-C', bare, 'worktree', 'add', '-q', checkout, 'HEAD'], {
+      stdio: 'ignore',
+    });
+    // With GIT_DIR naming the worktree's gitdir, as a hook exports it, a bare read run
+    // in the common dir with the inherited env describes the WORKTREE (not bare) and
+    // the install would skip a directory nothing else owns (the hook lane's round 9).
+    const checkoutGitDir = execFileSync(
+      'git',
+      ['-C', checkout, 'rev-parse', '--absolute-git-dir'],
+      { encoding: 'utf-8' },
+    ).trim();
+    const previous = process.env.GIT_DIR;
+    process.env.GIT_DIR = checkoutGitDir;
+    try {
+      expect(commonRepositoryIsBare(checkout)).toBe(true);
+      const result = await installHooksNonInteractive(checkout);
+      expect(result).not.toBeNull();
+      expect(fs.readFileSync(path.join(bare, 'hooks', 'pre-push'), 'utf-8')).toContain(
+        TOTEM_PREPUSH_MARKER,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = previous;
+    }
+  });
+
+  it('a listed worktree that exists but cannot say which hooks dir it runs makes the dir count as shared: the install skips and names it', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    for (const args of [
+      ['config', 'core.repositoryformatversion', '1'],
+      ['config', 'extensions.worktreeConfig', 'true'],
+    ]) {
+      execFileSync('git', ['-C', main, ...args], { stdio: 'ignore' });
+    }
+    // A shared absolute hooks dir outside the common one, so the common match fails and
+    // the other worktrees decide. Main keeps its own `.mh` through config.worktree, so
+    // nothing else runs the shared dir; a second linked worktree loses its `.git` pointer,
+    // so git still lists it (prunable) and its directory exists, but it cannot answer.
+    // A sibling that cannot answer must never clear a write (the bots' round 4).
+    const shared = path.join(tmpDir, 'shared-hooks');
+    execFileSync('git', ['-C', main, 'config', 'core.hooksPath', shared], { stdio: 'ignore' });
+    execFileSync('git', ['-C', main, 'config', '--worktree', 'core.hooksPath', '.mh'], {
+      stdio: 'ignore',
+    });
+    const linked2 = path.join(tmpDir, 'linked2');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'topic2', linked2], {
+      stdio: 'ignore',
+    });
+    fs.rmSync(path.join(linked2, '.git'));
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((message: unknown) => {
+      lines.push(String(message));
+    });
+    try {
+      expect(await installHooksNonInteractive(linked)).toBeNull();
+      expect(fs.existsSync(path.join(shared, 'pre-push'))).toBe(false);
+      expect(
+        lines.some(
+          (line) =>
+            line.includes('could not say which hooks directory') && line.includes('linked2'),
+        ),
+      ).toBe(true);
+      // The judgment names the sibling, and the boolean wrapper agrees.
+      const judgment = sharedHooksJudgment(linked, shared);
+      expect(judgment.ownedByMainWorktree).toBe(true);
+      expect(judgment.listed).toBe(true);
+      expect(judgment.unanswered.length).toBe(1);
+      expect(judgment.unanswered[0]).toContain('linked2');
+      expect(sharedHooksOwnedByMainWorktree(linked, shared)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a sibling that cannot answer, listed before one that runs the dir, does not take the blame: the skip names confirmed sharing only', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    for (const args of [
+      ['config', 'core.repositoryformatversion', '1'],
+      ['config', 'extensions.worktreeConfig', 'true'],
+    ]) {
+      execFileSync('git', ['-C', main, ...args], { stdio: 'ignore' });
+    }
+    // git lists worktrees in creation order: main, linked (self), linked2, linked3. Main
+    // overrides its hooks away; linked2 loses its `.git` pointer and cannot answer;
+    // linked3, created after it, genuinely runs the shared dir. The verdict is shared
+    // because linked3 runs it, and the explanation must say that, not blame linked2
+    // (the lane's slice read on the round-4 fold).
+    const shared = path.join(tmpDir, 'shared-hooks');
+    execFileSync('git', ['-C', main, 'config', 'core.hooksPath', shared], { stdio: 'ignore' });
+    execFileSync('git', ['-C', main, 'config', '--worktree', 'core.hooksPath', '.mh'], {
+      stdio: 'ignore',
+    });
+    const linked2 = path.join(tmpDir, 'linked2');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'topic2', linked2], {
+      stdio: 'ignore',
+    });
+    fs.rmSync(path.join(linked2, '.git'));
+    const linked3 = path.join(tmpDir, 'linked3');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'topic3', linked3], {
+      stdio: 'ignore',
+    });
+    // Pinned on linked3 itself: a worktree added after main's override inherits main's
+    // per-worktree value on this git (measured), so the shared dir is named explicitly.
+    execFileSync('git', ['-C', linked3, 'config', '--worktree', 'core.hooksPath', shared], {
+      stdio: 'ignore',
+    });
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((message: unknown) => {
+      lines.push(String(message));
+    });
+    try {
+      expect(await installHooksNonInteractive(linked)).toBeNull();
+      expect(fs.existsSync(path.join(shared, 'pre-push'))).toBe(false);
+      expect(lines.some((line) => line.includes('linked worktree'))).toBe(true);
+      expect(lines.some((line) => line.includes('could not say which hooks directory'))).toBe(
+        false,
+      );
+      const judgment = sharedHooksJudgment(linked, shared);
+      expect(judgment.ownedByMainWorktree).toBe(true);
+      expect(judgment.runs).toBe(true);
+      expect(judgment.unanswered.some((root) => root.includes('linked2'))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a repository whose worktrees git cannot list is never cleared for a write: the install skips and says so', async () => {
+    const { main, linked } = initRepoWithWorktree(tmpDir);
+    for (const args of [
+      ['config', 'core.repositoryformatversion', '1'],
+      ['config', 'extensions.worktreeConfig', 'true'],
+    ]) {
+      execFileSync('git', ['-C', main, ...args], { stdio: 'ignore' });
+    }
+    // Main's own config.worktree made unparseable: `git worktree list` reads every
+    // worktree's config and fails from here too, while this worktree's own reads still
+    // answer (measured: rev-parse from linked exits 0, the listing exits 128).
+    const shared = path.join(tmpDir, 'shared-hooks');
+    execFileSync('git', ['-C', main, 'config', 'core.hooksPath', shared], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(main, '.git', 'config.worktree'), '[core\n');
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((message: unknown) => {
+      lines.push(String(message));
+    });
+    try {
+      expect(await installHooksNonInteractive(linked)).toBeNull();
+      expect(fs.existsSync(path.join(shared, 'pre-push'))).toBe(false);
+      expect(lines.some((line) => line.includes('could not list the worktrees'))).toBe(true);
+      const judgment = sharedHooksJudgment(linked, shared);
+      expect(judgment.ownedByMainWorktree).toBe(true);
+      expect(judgment.listed).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'a worktree root ending in a space is read exactly, so the shared hooks dir it runs still counts: the install skips',
+    async () => {
+      // `worktree list --porcelain -z` ends each attribute with NUL and never trims; a
+      // line-split-and-trim read would run the lookup from a path that does not exist and
+      // read the directory as this worktree's own (the bots' round 4).
+      const main = path.join(tmpDir, 'main ');
+      fs.mkdirSync(main, { recursive: true });
+      const git = (args: string[], cwd: string) =>
+        execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+          cwd,
+          stdio: 'ignore',
+        });
+      git(['init', '-q'], main);
+      fs.writeFileSync(path.join(main, 'README.md'), 'x\n');
+      git(['add', 'README.md'], main);
+      git(['commit', '-q', '-m', 'init'], main);
+      const linked = path.join(tmpDir, 'linked');
+      git(['worktree', 'add', '-q', '-b', 'topic', linked], main);
+      const shared = path.join(tmpDir, 'shared-hooks');
+      git(['config', 'core.hooksPath', shared], main);
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        expect(await installHooksNonInteractive(linked)).toBeNull();
+        expect(fs.existsSync(path.join(shared, 'pre-push'))).toBe(false);
+        expect(sharedHooksJudgment(linked, shared).unanswered).toEqual([]);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it('parseWorktreeRoots reads both porcelain shapes exactly: NUL-separated from -z, line-separated from an older git, trailing spaces kept', () => {
+    // git 2.36 added `-z` to `worktree list --porcelain`; an older git (Ubuntu 22.04
+    // ships 2.34) gets the line form, which must keep a root's trailing space and drop
+    // only the line ending, and ignore the bare, locked and prunable attributes.
+    const nul = [
+      'worktree /repo/main ',
+      'HEAD 0123456789abcdef0123456789abcdef01234567',
+      'branch refs/heads/main',
+      '',
+      'worktree /repo/topic',
+      'HEAD 0123456789abcdef0123456789abcdef01234567',
+      'detached',
+      'locked media',
+      '',
+      'worktree /repo/gone',
+      'prunable gitdir file points to non-existent location',
+      '',
+      '',
+    ].join('\0');
+    expect(parseWorktreeRoots(nul, '\0')).toEqual(['/repo/main ', '/repo/topic', '/repo/gone']);
+
+    const lines = [
+      'worktree /repo/main ',
+      'HEAD 0123456789abcdef0123456789abcdef01234567',
+      'branch refs/heads/main',
+      '',
+      'worktree /repo/topic',
+      'HEAD 0123456789abcdef0123456789abcdef01234567',
+      'detached',
+      '',
+    ].join('\r\n');
+    expect(parseWorktreeRoots(lines, '\n')).toEqual(['/repo/main ', '/repo/topic']);
+
+    const bare = ['worktree /repo.git', 'bare', '', ''].join('\n');
+    expect(parseWorktreeRoots(bare, '\n')).toEqual(['/repo.git']);
+    expect(parseWorktreeRoots('', '\n')).toEqual([]);
+  });
+
+  it('scrubs the same git location variables core does', async () => {
+    const { envWithoutGitLocation } = await import('@mmnto/totem');
+    const env = {
+      GIT_DIR: 'a',
+      GIT_WORK_TREE: 'b',
+      GIT_COMMON_DIR: 'c',
+      GIT_INDEX_FILE: 'd',
+      GIT_OBJECT_DIRECTORY: 'e',
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: 'f',
+      GIT_CEILING_DIRECTORIES: 'g',
+      PATH: 'kept',
+      GIT_AUTHOR_NAME: 'kept',
+    };
+    expect(envForAnotherWorktree(env)).toEqual(envWithoutGitLocation(env));
+    expect(envForAnotherWorktree(env).PATH).toBe('kept');
+  });
+
+  it('a bare repository whose flag moved to config.worktree (extensions.worktreeConfig) still reads bare and writes', async () => {
+    const { main } = initRepoWithWorktree(tmpDir);
+    const bare = path.join(tmpDir, 'repo.git');
+    execFileSync('git', ['clone', '-q', '--bare', main, bare], { stdio: 'ignore' });
+    const checkout = path.join(tmpDir, 'bare-wt');
+    execFileSync('git', ['-C', bare, 'worktree', 'add', '-q', checkout, 'HEAD'], {
+      stdio: 'ignore',
+    });
+    // What `git sparse-checkout` does on a bare repository's worktree: the extension on,
+    // and core.bare moved out of `config` into the main worktree's `config.worktree`.
+    for (const args of [
+      ['config', 'core.repositoryformatversion', '1'],
+      ['config', 'extensions.worktreeConfig', 'true'],
+      ['config', '--worktree', 'core.bare', 'true'],
+      ['config', '--unset', 'core.bare'],
+    ]) {
+      execFileSync('git', ['-C', bare, ...args], { stdio: 'ignore' });
+    }
+    expect(/^\s*bare\s*=/m.test(fs.readFileSync(path.join(bare, 'config'), 'utf-8'))).toBe(false);
+
+    expect(commonRepositoryIsBare(checkout)).toBe(true);
+    const result = await installHooksNonInteractive(checkout);
+
+    expect(result).not.toBeNull();
+    expect(fs.existsSync(path.join(bare, 'hooks', 'pre-push'))).toBe(true);
   });
 
   // ── The installed tier survives a bare rewrite (mmnto-ai/totem#2753 fold F4) ──
@@ -1725,7 +2274,7 @@ describe('installHooksNonInteractive', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const strict = { ...RENDER, tier: 'strict' as const, fallbackCmd: getFallbackCommand(tmpDir) };
+    const strict = configless('strict');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(strict), TOTEM_PRECOMMIT_END) + ATTESTED_TRAILER,
@@ -1752,7 +2301,7 @@ describe('installHooksNonInteractive', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const strict = { ...RENDER, tier: 'strict' as const, fallbackCmd: getFallbackCommand(tmpDir) };
+    const strict = configless('strict');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(strict), TOTEM_PRECOMMIT_END),
@@ -1766,11 +2315,94 @@ describe('installHooksNonInteractive', () => {
     );
   });
 
+  // mmnto-ai/totem#3130 (the leg's F1, reproduced before the fold): with a schema
+  // default on `hooks.tier`, a config carrying ONLY `hooks.agentArming` parsed with
+  // `tier: 'standard'`, the resolver read that as a PIN, and a bare re-render
+  // downgraded a `--strict`-installed hook to standard with nothing saying so —
+  // the mmnto-ai/totem#2753 downgrade, reached through the key this build adds and
+  // the remedy its doctor row prints. RED on the pre-fold tree.
+  it('a config declaring only hooks.agentArming does not pin the tier: a strict-installed hook survives a bare re-render and gains the arming', async () => {
+    execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmpDir, 'pnpm-lock.yaml'), '');
+    const first = await installHooksNonInteractive(tmpDir, false, { tier: 'strict' });
+    expect(first!.preCommit).toBe('installed');
+    const hooksDir = path.join(tmpDir, '.git', 'hooks');
+    const before = fs.readFileSync(path.join(hooksDir, 'pre-push'), 'utf-8');
+    expect(before).toContain('\nTOTEM_HOOK_TIER="strict"\n');
+    expect(before).toContain('\nTOTEM_HOOK_AGENT_ARMING="off"\n');
+
+    // The repository then declares the arming — and nothing else — in its config.
+    fs.writeFileSync(
+      path.join(tmpDir, 'totem.yaml'),
+      'targets:\n  - glob: "docs/*.md"\n    type: lesson\n    strategy: markdown-heading\nhooks:\n  agentArming: strict\n',
+      'utf-8',
+    );
+    const again = await installHooksNonInteractive(tmpDir);
+    for (const [hook, marker, end] of [
+      ['pre-commit', TOTEM_PRECOMMIT_MARKER, TOTEM_PRECOMMIT_END],
+      ['pre-push', TOTEM_PREPUSH_MARKER, TOTEM_PREPUSH_END],
+    ] as const) {
+      const content = fs.readFileSync(path.join(hooksDir, hook), 'utf-8');
+      expect(declaredHookTier(content, marker, end), hook).toBe('strict');
+      expect(content, hook).toContain('\nTOTEM_HOOK_AGENT_ARMING="strict"\n');
+    }
+    expect(again!.prePush).toBe('overwritten');
+
+    // A FORCED re-render under the same config keeps the tier too: `--force`
+    // rewrites the file whole, but the tier it renders is still "nobody said".
+    const forced = await installHooksNonInteractive(tmpDir, true);
+    expect(forced!.prePush).toBe('overwritten');
+    for (const [hook, marker, end] of [
+      ['pre-commit', TOTEM_PRECOMMIT_MARKER, TOTEM_PRECOMMIT_END],
+      ['pre-push', TOTEM_PREPUSH_MARKER, TOTEM_PREPUSH_END],
+    ] as const) {
+      expect(
+        declaredHookTier(fs.readFileSync(path.join(hooksDir, hook), 'utf-8'), marker, end),
+        hook,
+      ).toBe('strict');
+    }
+
+    // And a block that declares only the legs knob — every cohort config's shape —
+    // pins nothing either (the pre-existing reach of the same defect). This is also
+    // the "declared strict, then the tier line deleted" transition: the installed
+    // strict survives, so stepping down is a declaration (`tier: standard` below).
+    fs.writeFileSync(
+      path.join(tmpDir, 'totem.yaml'),
+      'targets:\n  - glob: "docs/*.md"\n    type: lesson\n    strategy: markdown-heading\nhooks:\n  legsOwed:\n    enforce: block\n',
+      'utf-8',
+    );
+    await installHooksNonInteractive(tmpDir);
+    for (const [hook, marker, end] of [
+      ['pre-commit', TOTEM_PRECOMMIT_MARKER, TOTEM_PRECOMMIT_END],
+      ['pre-push', TOTEM_PREPUSH_MARKER, TOTEM_PREPUSH_END],
+    ] as const) {
+      expect(
+        declaredHookTier(fs.readFileSync(path.join(hooksDir, hook), 'utf-8'), marker, end),
+        hook,
+      ).toBe('strict');
+    }
+
+    // A DECLARED standard tier still pins — the repo asked for it.
+    fs.writeFileSync(
+      path.join(tmpDir, 'totem.yaml'),
+      'targets:\n  - glob: "docs/*.md"\n    type: lesson\n    strategy: markdown-heading\nhooks:\n  tier: standard\n',
+      'utf-8',
+    );
+    await installHooksNonInteractive(tmpDir);
+    expect(
+      declaredHookTier(
+        fs.readFileSync(path.join(hooksDir, 'pre-push'), 'utf-8'),
+        TOTEM_PREPUSH_MARKER,
+        TOTEM_PREPUSH_END,
+      ),
+    ).toBe('standard');
+  });
+
   it('lets an explicit tier flag win over the installed hook declaration', async () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const strict = { ...RENDER, tier: 'strict' as const, fallbackCmd: getFallbackCommand(tmpDir) };
+    const strict = configless('strict');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(strict), TOTEM_PRECOMMIT_END) + ATTESTED_TRAILER,
@@ -1828,7 +2460,7 @@ describe('installHooksNonInteractive', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const strict = { ...RENDER, tier: 'strict' as const, fallbackCmd: getFallbackCommand(tmpDir) };
+    const strict = configless('strict');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(strict), TOTEM_PRECOMMIT_END) + ATTESTED_TRAILER,
@@ -1854,7 +2486,7 @@ describe('installHooksNonInteractive', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const standard = { ...RENDER, fallbackCmd: getFallbackCommand(tmpDir) };
+    const standard = configless('standard');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(standard), TOTEM_PRECOMMIT_END),
@@ -1878,7 +2510,7 @@ describe('installHooksNonInteractive', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const strict = { ...RENDER, tier: 'strict' as const, fallbackCmd: getFallbackCommand(tmpDir) };
+    const strict = configless('strict');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(strict), TOTEM_PRECOMMIT_END) + ATTESTED_TRAILER,
@@ -1920,7 +2552,7 @@ describe('installHooksNonInteractive', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const standard = { ...RENDER, fallbackCmd: getFallbackCommand(tmpDir) };
+    const standard = configless('standard');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(standard), TOTEM_PRECOMMIT_END),
@@ -1950,7 +2582,7 @@ describe('installHooksNonInteractive', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     const hooksDir = path.join(tmpDir, '.git', 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
-    const strict = { ...RENDER, tier: 'strict' as const, fallbackCmd: getFallbackCommand(tmpDir) };
+    const strict = configless('strict');
     fs.writeFileSync(
       path.join(hooksDir, 'pre-commit'),
       withStaleComment(buildPreCommitHook(strict), TOTEM_PRECOMMIT_END) + ATTESTED_TRAILER,
@@ -1976,7 +2608,7 @@ describe('installHooksNonInteractive', () => {
     fs.mkdirSync(path.join(tmpDir, '.husky'), { recursive: true });
     const helperDir = path.join(tmpDir, '.totem', 'hooks');
     fs.mkdirSync(helperDir, { recursive: true });
-    const strict = { ...RENDER, tier: 'strict' as const, fallbackCmd: getFallbackCommand(tmpDir) };
+    const strict = configless('strict');
     fs.writeFileSync(
       path.join(helperDir, 'pre-push.sh'),
       withStaleComment(buildPrePushHook(strict), TOTEM_PREPUSH_END),
@@ -2554,7 +3186,11 @@ describe('upgradePrePushHookIfNeeded', () => {
 
   /** Canonical totem block: shebang stripped, trimmed — the expected upgrade output. */
   function expectedTotemBlock(): string {
-    return buildPrePushHook({ ...RENDER, fallbackCmd: getFallbackCommand(tmpDir) })
+    return buildPrePushHook({
+      ...RENDER,
+      agentArming: 'off' as const,
+      fallbackCmd: getFallbackCommand(tmpDir),
+    })
       .replace(/^#!\/bin\/sh\n/, '')
       .trim();
   }
@@ -2866,10 +3502,40 @@ describe('buildPreCommitHook agent detection', () => {
     const hook = buildPreCommitHook(RENDER);
     expect(hook).toContain('is_agent=0');
     expect(hook).toContain('is_agent=1');
+    // The names a live Claude Code shell actually exports (mmnto-ai/totem#2706):
+    // without these two the strict arm never fires on a Claude Code seat.
+    expect(hook).toContain('"$CLAUDECODE"');
+    expect(hook).toContain('"$CLAUDE_CODE_ENTRYPOINT"');
     expect(hook).toContain('CLAUDE_CODE_AGENT');
     expect(hook).toContain('CLAUDE_VERSION');
     expect(hook).toContain('CURSOR_TRACE_ID');
+    // The two mmnto-ai/totem#3042 added: a seat declaring itself per shell, and
+    // the one vehicle variable measured.
+    expect(hook).toContain('"$TOTEM_SELF_AGENT"');
+    expect(hook).toContain('"$ANTIGRAVITY_AGENT"');
     // GEMINI_API_KEY intentionally excluded — human devs export it for Totem's embedding provider
+    expect(hook).not.toContain('GEMINI_API_KEY');
+  });
+
+  it('tests every marker of the ONE table, in order, inside the arming guard (mmnto-ai/totem#3130)', () => {
+    expect(AGENT_SHELL_MARKERS).toEqual([
+      'CLAUDECODE',
+      'CLAUDE_CODE_ENTRYPOINT',
+      'CLAUDE_CODE_AGENT',
+      'CLAUDE_VERSION',
+      'CURSOR_TRACE_ID',
+      'TOTEM_SELF_AGENT',
+      'ANTIGRAVITY_AGENT',
+    ]);
+    const test = AGENT_SHELL_MARKERS.map((name) => `[ -n "$${name}" ]`).join(' || ');
+    for (const hook of [buildPreCommitHook(RENDER), buildPrePushHook(RENDER)]) {
+      expect(hook).toContain(
+        `is_agent=0\nif [ "$TOTEM_HOOK_AGENT_ARMING" = "strict" ]; then\n  if ${test}; then\n    is_agent=1\n  fi\nfi`,
+      );
+      // The downstream arms keep their one test — a `--strict` install arms every
+      // shell with or without the key.
+      expect(hook).toContain('if [ "$is_agent" = "1" ] || [ "$TOTEM_HOOK_TIER" = "strict" ]; then');
+    }
   });
 
   it('includes TOTEM_HOOK_TIER variable', () => {
@@ -2880,6 +3546,28 @@ describe('buildPreCommitHook agent detection', () => {
   it('sets TOTEM_HOOK_TIER to strict when tier is strict', () => {
     const hook = buildPreCommitHook({ ...RENDER, tier: 'strict' });
     expect(hook).toContain('TOTEM_HOOK_TIER="strict"');
+  });
+
+  it('renders TOTEM_HOOK_AGENT_ARMING on the line after the tier, in both enforcement hooks, at the value given (mmnto-ai/totem#3130)', () => {
+    for (const [build, marker] of [
+      [buildPreCommitHook, TOTEM_PRECOMMIT_MARKER],
+      [buildPrePushHook, TOTEM_PREPUSH_MARKER],
+    ] as const) {
+      for (const agentArming of ['off', 'strict'] as const) {
+        const hook = build({ ...RENDER, agentArming });
+        const lines = hook.split('\n');
+        const tierIdx = lines.findIndex((line) => line === 'TOTEM_HOOK_TIER="standard"');
+        expect(tierIdx).toBeGreaterThan(0);
+        expect(lines[tierIdx + 1]).toBe(`TOTEM_HOOK_AGENT_ARMING="${agentArming}"`);
+        // Inside the totem-owned block, so the doctor compare and `declaredHookTier` see it.
+        expect(hook.indexOf(marker)).toBeLessThan(hook.indexOf('TOTEM_HOOK_AGENT_ARMING='));
+        // The tier reader is unmoved by the extra assignment line.
+        expect(declaredHookTier(hook, marker, TOTEM_PRECOMMIT_END) ?? 'standard').toBe('standard');
+      }
+    }
+    // The tier-less hooks carry no arming line.
+    expect(buildHookContent(RENDER)).not.toContain('TOTEM_HOOK_AGENT_ARMING');
+    expect(buildPostCheckoutHookContent(RENDER)).not.toContain('TOTEM_HOOK_AGENT_ARMING');
   });
 });
 
@@ -3000,6 +3688,89 @@ describe('buildPreCommitHook strict evidence — executed under sh (mmnto-ai/tot
     const r = spawnSync('sh', ['./pre-commit'], { cwd: tmpDir, encoding: 'utf-8', env });
     return { status: r.status, stdout: r.stdout };
   }
+
+  it.skipIf(!shellOk)(
+    'arms strict under CLAUDECODE=1 or CLAUDE_CODE_ENTRYPOINT alone, the variables a live Claude Code shell exports (mmnto-ai/totem#2706)',
+    () => {
+      // Every marker scrubbed first, so the control proves this checkout passes
+      // with no marker at all and each armed case proves ONE variable by itself.
+      // RED on the previous block, which tested only CLAUDE_CODE_AGENT,
+      // CLAUDE_VERSION and CURSOR_TRACE_ID: five seat-measurements in the issue
+      // thread found no live Claude Code session carrying any of those, so the
+      // strict arm never fired for the seats it was written for.
+      // The ONE table the hook renders from (mmnto-ai/totem#3130): a seat shell
+      // exports TOTEM_SELF_AGENT, so a five-name scrub would leave this control
+      // armed on any cohort seat.
+      const scrubbed: NodeJS.ProcessEnv = { ...process.env };
+      for (const name of AGENT_SHELL_MARKERS) {
+        delete scrubbed[name];
+      }
+      const control = runHookWith(scrubbed);
+      expect(control.stdout).not.toContain('no totem spec run artifact');
+      expect(control.status).toBe(0);
+
+      const byClaudecode = runHookWith({ ...scrubbed, CLAUDECODE: '1' });
+      expect(byClaudecode.status).toBe(1);
+      expect(byClaudecode.stdout).toContain(
+        'no totem spec run artifact under .totem/artifacts/runs/',
+      );
+
+      const byEntrypoint = runHookWith({ ...scrubbed, CLAUDE_CODE_ENTRYPOINT: 'cli' });
+      expect(byEntrypoint.status).toBe(1);
+      expect(byEntrypoint.stdout).toContain('no totem spec run artifact');
+    },
+  );
+
+  // The opt-in ruling (mmnto-ai/totem#3130), executed on the pre-commit: with the
+  // arming rendered 'off' — the schema default — a shell carrying EVERY marker
+  // commits on the standard arm (no spec-evidence gate), and with it rendered
+  // 'strict' each of the two names mmnto-ai/totem#3042 added arms by itself. RED
+  // on the pre-#3130 template for the first case (any marker armed) and the
+  // second (the two names were not tested).
+  it.skipIf(!shellOk)(
+    'arming off: every marker set at once still commits on the standard arm; arming strict: the two new names each arm alone',
+    () => {
+      const scrubbed: NodeJS.ProcessEnv = { ...process.env };
+      for (const name of AGENT_SHELL_MARKERS) delete scrubbed[name];
+      const everyMarker: NodeJS.ProcessEnv = { ...scrubbed };
+      for (const name of AGENT_SHELL_MARKERS) everyMarker[name] = '1';
+
+      fs.writeFileSync(
+        path.join(tmpDir, 'pre-commit-off'),
+        buildPreCommitHook({ ...RENDER, agentArming: 'off' }),
+      );
+      const off = spawnSync('sh', ['./pre-commit-off'], {
+        cwd: tmpDir,
+        encoding: 'utf-8',
+        env: everyMarker,
+      });
+      expect(off.stdout).not.toContain('no totem spec run artifact');
+      expect(off.status).toBe(0);
+
+      // The armed hook (RENDER renders 'strict'): the whole set blocks, and so
+      // does each new name alone.
+      expect(runHookWith(everyMarker).status).toBe(1);
+      for (const name of ['TOTEM_SELF_AGENT', 'ANTIGRAVITY_AGENT'] as const) {
+        const alone = runHookWith({ ...scrubbed, [name]: 'seat-or-vehicle' });
+        expect(alone.status).toBe(1);
+        expect(alone.stdout).toContain('no totem spec run artifact under .totem/artifacts/runs/');
+      }
+
+      // And the pinned tier still governs every shell: strict tier, arming off,
+      // no marker at all → the gate runs.
+      fs.writeFileSync(
+        path.join(tmpDir, 'pre-commit-strict-tier'),
+        buildPreCommitHook({ ...RENDER, tier: 'strict', agentArming: 'off' }),
+      );
+      const strictTier = spawnSync('sh', ['./pre-commit-strict-tier'], {
+        cwd: tmpDir,
+        encoding: 'utf-8',
+        env: scrubbed,
+      });
+      expect(strictTier.status).toBe(1);
+      expect(strictTier.stdout).toContain('no totem spec run artifact');
+    },
+  );
 
   it.skipIf(!shellOk)(
     'reports a reader that cannot run DISTINCTLY from missing evidence, and still fails closed',
@@ -3945,7 +4716,12 @@ describe('buildPrePushHook with strict tier', () => {
   it('includes agent detection snippet', () => {
     const hook = buildPrePushHook({ ...RENDER, tier: 'strict' });
     expect(hook).toContain('is_agent=0');
+    expect(hook).toContain('"$CLAUDECODE"');
+    expect(hook).toContain('"$CLAUDE_CODE_ENTRYPOINT"');
     expect(hook).toContain('CLAUDE_CODE_AGENT');
+    expect(hook).toContain('"$TOTEM_SELF_AGENT"');
+    expect(hook).toContain('"$ANTIGRAVITY_AGENT"');
+    expect(hook).toContain('if [ "$TOTEM_HOOK_AGENT_ARMING" = "strict" ]; then');
   });
 
   // mmnto-ai/totem#1908 — doctor --strict is wired into the strict-tier
@@ -4204,26 +4980,40 @@ describe('the review-leg floor arm executed under sh (mmnto-ai/totem#2698)', () 
   const HELP_WITHOUT_GATE =
     'Totem: local-first toolkit\n\nUsage: totem [command]\n\nCommands:\n  init         Initialize Totem\n  lint         Run compiled rules\n  merge-gate   Gate a merge';
 
-  function runHook(options: { tier: 'strict' | 'standard'; agent: boolean }): {
+  function runHook(options: {
+    tier: 'strict' | 'standard';
+    agent: boolean;
+    /** Which marker arms the agent (default the legacy explicit export). */
+    marker?: (typeof AGENT_SHELL_MARKERS)[number];
+    /** The rendered arming (default RENDER's 'strict', the pre-#3130 premise). */
+    agentArming?: 'off' | 'strict';
+  }): {
     status: number | null;
     stdout: string;
     stderr: string;
   } {
     fs.writeFileSync(
       path.join(repoDir, 'pre-push'),
-      buildPrePushHook({ ...RENDER, tier: options.tier }),
+      buildPrePushHook({
+        ...RENDER,
+        tier: options.tier,
+        agentArming: options.agentArming ?? RENDER.agentArming,
+      }),
     );
-    // Every agent-detection variable is cleared explicitly: this suite runs
-    // inside an agent session, and an inherited CLAUDE_CODE_AGENT would make
-    // the standard-tier cases silently exercise the strict arm.
+    // Every agent-detection variable is cleared explicitly, from the ONE table
+    // the hook renders (mmnto-ai/totem#3130): this suite runs inside an agent
+    // session, and an inherited CLAUDECODE=1 (what Claude Code really exports,
+    // mmnto-ai/totem#2706), CLAUDE_CODE_AGENT or a seat's TOTEM_SELF_AGENT would
+    // make the standard-tier cases silently exercise the strict arm.
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: [binDir, process.env['PATH'] ?? ''].join(path.delimiter),
     };
-    delete env['CLAUDE_CODE_AGENT'];
-    delete env['CLAUDE_VERSION'];
-    delete env['CURSOR_TRACE_ID'];
-    if (options.agent) env['CLAUDE_CODE_AGENT'] = '1';
+    for (const name of AGENT_SHELL_MARKERS) delete env[name];
+    if (options.agent) {
+      const marker = options.marker ?? 'CLAUDE_CODE_AGENT';
+      env[marker] = marker === 'CLAUDE_CODE_ENTRYPOINT' ? 'cli' : '1';
+    }
     const result = spawnSync('sh', ['./pre-push'], { cwd: repoDir, env, encoding: 'utf-8' });
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
   }
@@ -4290,6 +5080,82 @@ describe('the review-leg floor arm executed under sh (mmnto-ai/totem#2698)', () 
     expect(invocations()).not.toContain('legs gate --advisory');
     expect(r.status).toBe(1);
   });
+
+  // Executed, not string-matched: the pre-push arm fires on the two variables a
+  // live Claude Code shell exports (mmnto-ai/totem#2706), on the standard tier,
+  // with every other marker scrubbed. RED on the previous block, where each of
+  // these ran the advisory arm and passed.
+  for (const marker of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'] as const) {
+    it.skipIf(!shellOk)(
+      `a Claude Code shell (${marker} alone) on the standard tier takes the strict arm`,
+      () => {
+        writeStub({ helpText: HELP_WITH_GATE, gateExit: 3 });
+        const r = runHook({ tier: 'standard', agent: true, marker });
+        expect(invocations()).toContain('legs gate');
+        expect(invocations()).not.toContain('legs gate --advisory');
+        expect(r.status).toBe(1);
+        expect(r.stdout).toContain('[Totem] BLOCKED: this push is legs-owed');
+      },
+    );
+  }
+
+  // The two names mmnto-ai/totem#3042 added to the table, executed: a seat that
+  // declares itself per shell (TOTEM_SELF_AGENT — the Kimi, Codex and Gemini CLI
+  // seats export no vehicle variable) and the one measured vehicle variable
+  // (ANTIGRAVITY_AGENT). RED on the five-name block, where both ran advisory.
+  for (const marker of ['TOTEM_SELF_AGENT', 'ANTIGRAVITY_AGENT'] as const) {
+    it.skipIf(!shellOk)(
+      `a seat shell (${marker} alone) on the standard tier takes the strict arm when the hook is armed`,
+      () => {
+        writeStub({ helpText: HELP_WITH_GATE, gateExit: 3 });
+        const r = runHook({ tier: 'standard', agent: true, marker, agentArming: 'strict' });
+        expect(invocations()).toContain('legs gate');
+        expect(invocations()).not.toContain('legs gate --advisory');
+        expect(r.status).toBe(1);
+        expect(r.stdout).toContain('[Totem] BLOCKED: this push is legs-owed');
+      },
+    );
+  }
+
+  // The opt-in ruling itself (mmnto-ai/totem#3130), executed: with the arming
+  // rendered 'off' — the schema default — EVERY marker in the shell at once still
+  // takes the advisory arm on the standard tier, and nothing strict runs. RED on
+  // the pre-#3130 template, where any one marker armed the strict arm.
+  it.skipIf(!shellOk)(
+    'arming off: a shell carrying every marker on the standard tier takes the advisory arm, nothing strict runs',
+    () => {
+      writeStub({ helpText: HELP_WITH_GATE, gateExit: 3 });
+      fs.writeFileSync(
+        path.join(repoDir, 'pre-push'),
+        buildPrePushHook({ ...RENDER, tier: 'standard', agentArming: 'off' }),
+      );
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: [binDir, process.env['PATH'] ?? ''].join(path.delimiter),
+      };
+      for (const name of AGENT_SHELL_MARKERS) env[name] = '1';
+      const r = spawnSync('sh', ['./pre-push'], { cwd: repoDir, env, encoding: 'utf-8' });
+      // The gate exits 3 ("owed, no deposit") and the advisory arm reads it as a
+      // block too (mmnto-ai/totem#2771) — so what distinguishes the arms here is the
+      // argv the CLI received and the absence of the strict-only steps.
+      expect(invocations()).toContain('legs gate --advisory');
+      expect(invocations()).not.toContain('legs gate');
+      expect(invocations().some((line) => line.startsWith('doctor --strict'))).toBe(false);
+      expect(invocations().some((line) => line.startsWith('review'))).toBe(false);
+      expect(r.stdout).not.toContain('Running doctor --strict');
+    },
+  );
+
+  it.skipIf(!shellOk)(
+    'arming off does not disarm a strict-tier hook: the pinned tier still governs every shell',
+    () => {
+      writeStub({ helpText: HELP_WITH_GATE, gateExit: 3 });
+      const r = runHook({ tier: 'strict', agent: false, agentArming: 'off' });
+      expect(invocations()).toContain('legs gate');
+      expect(invocations()).not.toContain('legs gate --advisory');
+      expect(r.status).toBe(1);
+    },
+  );
 
   it.skipIf(!shellOk)(
     'standard tier, no agent: --advisory is passed and exit 0 proceeds past the arm',
@@ -4503,9 +5369,10 @@ describe('the review-leg floor arm COMPOSED with the real gate (mmnto-ai/totem#2
       ...process.env,
       PATH: [binDir, process.env['PATH'] ?? ''].join(path.delimiter),
     };
-    delete env['CLAUDE_CODE_AGENT'];
-    delete env['CLAUDE_VERSION'];
-    delete env['CURSOR_TRACE_ID'];
+    // Scrubbed for the same reason as the arm suite above, from the one table
+    // (mmnto-ai/totem#3130): this suite runs inside a Claude Code shell, which
+    // exports CLAUDECODE=1 (mmnto-ai/totem#2706), on a seat exporting TOTEM_SELF_AGENT.
+    for (const name of AGENT_SHELL_MARKERS) delete env[name];
     const result = spawnSync('sh', ['./pre-push'], { cwd: repoDir, env, encoding: 'utf-8' });
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
   }
@@ -4599,7 +5466,7 @@ describe('the review-leg floor arm COMPOSED with the real gate (mmnto-ai/totem#2
       // 2/2 with an accented owed path among them: the measured result of
       // reading both sides raw.
       expect(r.stdout).toContain('· covers 2/2 owed paths ·');
-      expect(r.stdout).toContain('blocking=0 material=1 folded=1');
+      expect(r.stdout).toContain('blocking=0 material=1 minor=0 question=0 folded=1');
       expect(r.stdout).not.toContain('BLOCKED');
       expect(r.status).toBe(0);
     },

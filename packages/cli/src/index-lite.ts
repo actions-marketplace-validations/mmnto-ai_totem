@@ -112,8 +112,18 @@ program
     '--bare',
     'Initialize without package manager checks or Git hooks (ideal for notes/docs repos)',
   )
-  .option('--pilot', 'Enable pilot mode — hooks warn instead of block during initial adoption')
-  .option('--strict', 'Use strict enforcement tier (spec-required + review gate for agents)')
+  .option(
+    '--pilot',
+    'Pilot tier for the action gates installed with --gates in this run (a deny prints and exits 0; a gate that cannot be evaluated still blocks). A generated yaml or toml config gains pilot: true, which nothing reads yet (a generated totem.config.ts does not take it today, mmnto-ai/totem#3083); an existing config is left as it is; the git hooks are NOT affected (mmnto-ai/totem#2815)',
+  )
+  .option(
+    '--strict',
+    'Use the strict enforcement tier for every shell (spec-required + review gate); an AI-agent shell alone is armed with --agent-arming (mmnto-ai/totem#3130)',
+  )
+  .option(
+    '--agent-arming',
+    'Declare hooks.agentArming: strict in the generated config: an AI-agent shell (Claude Code, Cursor, Antigravity, any seat exporting TOTEM_SELF_AGENT) arms the strict tier while a human keeps the pinned tier (off by default; moot under --strict; mmnto-ai/totem#3130)',
+  )
   .option('--global', 'Create a personal profile in ~/.totem/ for use across all projects')
   .option(
     '-y, --yes',
@@ -124,6 +134,7 @@ program
       bare?: boolean;
       pilot?: boolean;
       strict?: boolean;
+      agentArming?: boolean;
       global?: boolean;
       yes?: boolean;
     }) => {
@@ -133,6 +144,7 @@ program
           bare: options.bare,
           pilot: options.pilot,
           strict: options.strict,
+          agentArming: options.agentArming,
           global: options.global,
           yes: options.yes,
         });
@@ -424,7 +436,8 @@ lessonCmd
   .action(async (text: string) => {
     try {
       const { lessonAddCommand } = await import('./commands/lesson.js');
-      await lessonAddCommand(text);
+      // The lite build has no `sync` command (mmnto-ai/totem#3008): no background re-index.
+      await lessonAddCommand(text, { backgroundSync: false });
     } catch (err) {
       handleError(err);
     }
@@ -477,10 +490,11 @@ const ruleCmd = program.command('rule').description('Manage compiled rules');
 ruleCmd
   .command('list')
   .description('List all compiled rules')
-  .action(async () => {
+  .option('--blocking', 'Only the active rules that block lint (hard tier and error severity)')
+  .action(async (opts: { blocking?: boolean }) => {
     try {
       const { ruleListCommand } = await import('./commands/rule.js');
-      await ruleListCommand();
+      await ruleListCommand({ blocking: opts.blocking === true });
     } catch (err) {
       handleError(err);
     }

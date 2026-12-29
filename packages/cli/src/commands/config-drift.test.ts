@@ -15,6 +15,7 @@ import { AI_PROMPT_BLOCK, buildNpxCommand, REFLEX_VERSION } from '../commands/in
 import { DOCS_SYSTEM_PROMPT } from './docs.js';
 import { REVIEW_LOOP_SKILL_CONTENT, REVIEW_REPLY_SKILL_CONTENT } from './init-templates.js';
 import {
+  AGENT_SHELL_MARKERS,
   buildPreCommitHook,
   buildPrePushHook,
   TOTEM_PRECOMMIT_MARKER,
@@ -26,9 +27,12 @@ const ROOT = path.resolve(__dirname, '..', '..', '..', '..');
 
 // The default render options the hook builders take since mmnto-ai/totem#2692
 // (required options object, no defaulted parameter) — this repo pins no
-// `totemDir`, so `tools/` renders at the schema default.
+// `totemDir`, so `tools/` renders at the schema default. The arming is at ITS
+// schema default here: these cases compare structure, not the arming line
+// (tools-hook-parity.test.ts pins the bytes at the arming this repo declares).
 const RENDER = {
   tier: 'standard' as const,
+  agentArming: 'off' as const,
   totemDir: '.totem',
   fallbackCmd: 'pnpm dlx @mmnto/cli',
 };
@@ -171,6 +175,61 @@ describe('agent instruction files match consumer AI_PROMPT_BLOCK', () => {
     expect(AI_PROMPT_BLOCK).toContain('hooks.legsOwed.globs');
     expect(AI_PROMPT_BLOCK).toContain('totem legs deposit --sha HEAD --from <findings.json>');
     expect(AI_PROMPT_BLOCK).toContain(`totem:reflexes:version:${REFLEX_VERSION}`);
+  });
+
+  // The agent-detection half of the same sentence: on which variables an agent
+  // shell is recognised, and what arms it. Before mmnto-ai/totem#2706 the sentence
+  // said "which AI agents get automatically" while the hook tested names no Claude
+  // Code session exports, so an agent following its CLAUDE.md was told about an
+  // arm that never fired; since mmnto-ai/totem#3130 the arm is OPT-IN through
+  // `hooks.agentArming`, so a clause that still promised the strict tier
+  // "automatically" would describe an arm the default install no longer has. The
+  // variables, the key, its default and the re-render are locked by name: the
+  // five marker names a shell carries, read from the one table
+  // (AGENT_SHELL_MARKERS); the two explicit-export aliases, CLAUDE_CODE_AGENT and
+  // CLAUDE_VERSION, stay in the hook's table and deliberately out of the prose.
+  // The version guard in the two tests above cannot fail on its own (the block
+  // interpolates the same constant), so the literal pin here is what makes a
+  // clause edit without a bump loud: bump both together.
+  it('the gate clause names the arming key, its default, the variables, and the re-render', () => {
+    expect(AI_PROMPT_BLOCK).not.toContain('a Claude Code or Cursor seat gets automatically');
+    expect(AI_PROMPT_BLOCK).toContain("`hooks.agentArming: 'strict'`");
+    expect(AI_PROMPT_BLOCK).toContain('off by default');
+    for (const marker of AGENT_SHELL_MARKERS) {
+      if (marker === 'CLAUDE_CODE_AGENT' || marker === 'CLAUDE_VERSION') continue; // explicit-export aliases, not named in prose
+      expect(AI_PROMPT_BLOCK).toContain(`\`${marker}\``);
+    }
+    expect(AI_PROMPT_BLOCK).toContain('totem hook install --force');
+    expect(AI_PROMPT_BLOCK).toContain('totem hook install --strict');
+    expect(AI_PROMPT_BLOCK).not.toContain('which AI agents get automatically');
+    expect(REFLEX_VERSION).toBe(19);
+  });
+
+  // The degradation item (mmnto-ai/totem#2933 ask 3): when the Totem MCP tools
+  // are absent from a session, the two MUST-call reflexes name their CLI
+  // fallbacks instead of failing silently. Both verbs are locked by name inside
+  // the new item, so a later edit that drops either one is loud.
+  it('the reflex block names the CLI fallbacks for absent Totem tools', () => {
+    const start = AI_PROMPT_BLOCK.indexOf('**When the Totem tools are absent:**');
+    expect(start).toBeGreaterThan(-1);
+    const end = AI_PROMPT_BLOCK.indexOf('\n', start);
+    const item = AI_PROMPT_BLOCK.slice(start, end);
+    expect(item).toContain('totem search "<query>"');
+    expect(item).toContain('totem lesson add "<text>"');
+    expect(item).toContain('Tell the user');
+    // The item claims only what the agent can see: the tools, not the server.
+    expect(item).toContain('(hosts may prefix MCP tool names)');
+    expect(item).toContain('the Totem MCP tools are not available in this session');
+    expect(item).not.toContain('server is not connected');
+    // The item names no cause and no doctor row: in the one cause it once
+    // named (an untrusted Gemini CLI folder) Gemini CLI does not load the
+    // project GEMINI.md, so the item could not reach that seat.
+    expect(item).not.toContain('Gemini');
+    expect(item).not.toContain('totem doctor');
+    // Scoped to agents with a terminal: a cloud bot with no local CLI (the
+    // block's own Cloud / PR Review Bots section) stops at telling the user.
+    expect(item).toContain('Tell the user. If you have a terminal, use it instead:');
+    expect(item.endsWith('A cloud bot with no local CLI stops at telling the user.')).toBe(true);
   });
 });
 

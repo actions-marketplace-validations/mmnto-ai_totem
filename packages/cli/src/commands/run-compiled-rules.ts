@@ -56,6 +56,20 @@ export interface RunCompiledRulesOptions {
   /** True if we are linting staged changes only */
   isStaged?: boolean;
   /**
+   * Read file content for AST and file-scoped checks from the HEAD blob
+   * (`git show HEAD:<file>`) instead of the worktree (mmnto-ai/totem#3048).
+   * Set for the branch-vs-base scope — forced by `--branch` / `--base` or
+   * reached by the clean-tree fallback — whose diff is `<base>...HEAD`: the
+   * bytes judged are then the commits being pushed, so an unsaved edit can
+   * neither hide a pushed violation nor block a clean push. `isStaged` wins
+   * when a caller sets both. On a rule path a failed read is
+   * `HEAD_READ_FAILED`, never a silent worktree fallback; the AST-context
+   * classifier, which reads through the same strategy, skips a file whose read
+   * returns null, raises the reader's failure like the rule paths, and never
+   * reads the disk under this scope.
+   */
+  readFromHead?: boolean;
+  /**
    * Bounded regex execution timeout mode (mmnto-ai/totem#1641). `strict`
    * (default) surfaces regex timeouts as lint errors that contribute to
    * the non-zero exit code. `lenient` skips the timing-out rule-file pair
@@ -372,6 +386,7 @@ export async function runCompiledRules(
     ignorePatterns,
     tag,
     isStaged,
+    readFromHead,
     regexTimeoutMode,
     astParseMode,
   } = options;
@@ -519,15 +534,129 @@ export async function runCompiledRules(
   // so both staged and non-staged paths need the repo root for file resolution.
   const repoRoot = resolveGitRoot(cwd);
 
-  // Enrich with AST context
+  // Blob reader for the AST-context classifier, the AST rules and the regex
+  // path's file-scoped checks, defined ONCE above all three (Prop 310 slice 2,
+  // falsification round 2026-08-21; widened to the classifier by read 2 of
+  // mmnto-ai/totem#3048). It was previously defined inside the AST block, so the
+  // regex path had no way to reach it — and a Prop 310 `requires: {scope: file}`
+  // check evaluated there would have read the WORKTREE while `--staged` was
+  // judging the index. That is fail-open in the direction that matters: a
+  // required context deleted in the staged edit but still on disk would satisfy
+  // the requirement and let the staged violation through the pre-commit gate.
+  // The classifier matters the same way: it decides which added lines are code,
+  // so a line commented out on disk or in the index but live at HEAD would
+  // otherwise drop a pushed violation. One reader, every path, same bytes.
+  //
+  // Two blob sources (mmnto-ai/totem#3048): the index under `--staged`
+  // (`git show :<file>`) and HEAD under the branch-vs-base scope
+  // (`git show HEAD:<file>`), whose diff is `<base>...HEAD` — the bytes judged
+  // are then the commits being pushed, so an unsaved edit can neither hide a
+  // pushed violation nor block a clean push. `isStaged` wins when a caller sets
+  // both. Outside both, the strategy stays undefined and the worktree is read.
+  // Both git reads inherit the process environment (plus LC_ALL=C). The
+  // reader's subject is the repository the diff came from, and the diff was
+  // produced by a git that inherited these same variables: a hook's GIT_DIR
+  // names this repository, a partial commit's GIT_INDEX_FILE names the index
+  // being committed, and a checkout selected through GIT_DIR + GIT_WORK_TREE
+  // has no .git of its own for a scrubbed child to find. Scrubbing them
+  // (mmnto-ai/totem#3114 round 2) broke the last two; the core helper that
+  // scrubs is for reads that must describe the cwd, which this is not (round 4).
+  const blobSource = isStaged
+    ? {
+        ref: '',
+        probe: ['ls-files', '-s'],
+        code: 'STAGED_READ_FAILED' as const,
+        noun: 'staged',
+        cure: 'The file may not exist in the index or may be staged for deletion. Ensure --staged is used correctly.',
+      }
+    : readFromHead
+      ? {
+          ref: 'HEAD',
+          probe: ['ls-tree', 'HEAD'],
+          code: 'HEAD_READ_FAILED' as const,
+          noun: 'HEAD',
+          cure: 'The file may not exist at HEAD. The branch-vs-base scope judges the commits being pushed, read from the checked-out HEAD.',
+        }
+      : undefined;
+  let blobReadStrategy: ((filePath: string) => Promise<string | null>) | undefined = undefined;
+  if (blobSource !== undefined && repoRoot) {
+    const { ref, probe, code, noun, cure } = blobSource;
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C' };
+    blobReadStrategy = async (filePath: string) => {
+      try {
+        // 1. Skip what `git show` cannot render as a file: a symlink (mode
+        //    120000) and a submodule gitlink (mode 160000, whose commit object
+        //    lives in the submodule, not here — a bump appears in the diff as a
+        //    `+Subproject commit` line). `git ls-files -s` (the index) and
+        //    `git ls-tree HEAD` (HEAD) both print the mode first. The `--`
+        //    separator prevents filePath values starting with `-` from being
+        //    interpreted as git options.
+        //
+        //    `--recurse-submodules` is deliberately ABSENT: combining it with
+        //    `-s` requires Git ≥2.36, this project declares no minimum Git
+        //    version, and on an older Git the flag makes the whole staged read
+        //    fail as `STAGED_READ_FAILED` — turning a supported setup into a
+        //    hard error. It bought nothing here either: the staged content is
+        //    read by `git show :<file>` below, which the flag does not affect,
+        //    so its only role was this symlink probe. Do not re-add it without
+        //    also declaring a minimum Git version.
+        const lsOutput = safeExec('git', [...probe, '--', filePath], {
+          cwd: repoRoot,
+          env: childEnv,
+        });
+        if (lsOutput.startsWith('120000 ') || lsOutput.startsWith('160000 ')) {
+          return null; // not a file blob: no AST read, no requirement text, no classification
+        }
+
+        // 2. Read the blob (the index when `ref` is empty, else HEAD)
+        const content = safeExec('git', ['show', `${ref}:${filePath}`], {
+          cwd: repoRoot,
+          trim: false,
+          env: childEnv,
+        });
+
+        // 3. Normalize CRLF to LF specifically for the blob callback
+        // totem-context: Invariant #4 refers to an internal invariant number, not an issue ref
+        // Disk-read callback preserves existing behavior per Invariant #4.
+        return content.replace(/\r\n/g, '\n');
+      } catch (err) {
+        // Explicit throw per Failure Mode 1 decision
+        throw new TotemError(
+          code,
+          `Failed to read ${noun} content for ${filePath}`,
+          `git show ${ref}:${filePath} failed. ${cure}`,
+          err,
+        );
+      }
+    };
+  }
+
+  // Enrich with AST context — from the same blob the rules read
+  // (mmnto-ai/totem#3048 read 2): the classifier decides which added lines are
+  // code, so under a blob scope it must not read the index or the disk. With no
+  // blob reader the gate keeps its own index-then-disk default (the uncommitted
+  // scope). A blob reader's failure here is the run's failure, as it is on the
+  // rule paths (mmnto-ai/totem#3114 round 1): the ast-gate contract has an
+  // injected reader's throw propagate, since a blob that cannot be read must not
+  // silently no-match. Every other classification failure keeps the advisory
+  // fall-back to raw matching, which fails toward flagging.
   try {
-    await enrichWithAstContext(additions, { cwd: repoRoot ?? cwd });
+    await enrichWithAstContext(additions, {
+      cwd: repoRoot ?? cwd,
+      ...(blobReadStrategy !== undefined ? { readStrategy: blobReadStrategy } : {}),
+    });
     const classified = additions.filter((a) => a.astContext !== undefined).length;
     if (classified > 0) {
       log.dim(tag, `AST classified ${classified}/${additions.length} additions`);
     }
+  } catch (err) {
+    if (
+      err instanceof TotemError &&
+      (err.code === 'STAGED_READ_FAILED' || err.code === 'HEAD_READ_FAILED')
+    ) {
+      throw err;
+    }
     // totem-context: intentional graceful degradation — AST enrichment is best-effort
-  } catch {
     log.dim(tag, 'AST classification unavailable, falling back to raw matching');
   }
 
@@ -606,61 +735,8 @@ export async function runCompiledRules(
       );
     }
   };
-  // Staged-content reader, hoisted above BOTH dispatchers (Prop 310 slice 2,
-  // falsification round 2026-08-21). It was previously defined inside the AST
-  // block, so the regex path had no way to reach it — and a Prop 310
-  // `requires: {scope: file}` check evaluated there would have read the WORKTREE
-  // while `--staged` was judging the index. That is fail-open in the direction
-  // that matters: a required context deleted in the staged edit but still on
-  // disk would satisfy the requirement and let the staged violation through the
-  // pre-commit gate. One reader, both paths, same bytes.
-  let stagedReadStrategy: ((filePath: string) => Promise<string | null>) | undefined = undefined;
-  if (isStaged && repoRoot) {
-    stagedReadStrategy = async (filePath: string) => {
-      try {
-        // 1. Detect symlinks explicitly (git ls-files -s returns mode 120000).
-        //    The `--` separator prevents filePath values starting with `-` from
-        //    being interpreted as git options.
-        //
-        //    `--recurse-submodules` is deliberately ABSENT: combining it with
-        //    `-s` requires Git ≥2.36, this project declares no minimum Git
-        //    version, and on an older Git the flag makes the whole staged read
-        //    fail as `STAGED_READ_FAILED` — turning a supported setup into a
-        //    hard error. It bought nothing here either: the staged content is
-        //    read by `git show :<file>` below, which the flag does not affect,
-        //    so its only role was this symlink probe. Do not re-add it without
-        //    also declaring a minimum Git version.
-        const lsOutput = safeExec('git', ['ls-files', '-s', '--', filePath], {
-          cwd: repoRoot,
-          env: { ...process.env, LC_ALL: 'C' },
-        });
-        if (lsOutput.startsWith('120000 ')) {
-          return null; // Explicitly exclude symlinks from AST checks
-        }
-
-        // 2. Read staged content
-        const content = safeExec('git', ['show', `:${filePath}`], {
-          cwd: repoRoot,
-          trim: false,
-          env: { ...process.env, LC_ALL: 'C' },
-        });
-
-        // 3. Normalize CRLF to LF specifically for the staged callback
-        // totem-context: Invariant #4 refers to an internal invariant number, not an issue ref
-        // Disk-read callback preserves existing behavior per Invariant #4.
-        return content.replace(/\r\n/g, '\n');
-      } catch (err) {
-        // Explicit throw per Failure Mode 1 decision
-        throw new TotemError(
-          'STAGED_READ_FAILED',
-          `Failed to read staged content for ${filePath}`,
-          `git show :${filePath} failed. The file may not exist in the index or may be staged for deletion. Ensure --staged is used correctly.`,
-          { cause: err },
-        );
-      }
-    };
-  }
-
+  // The blob reader both dispatchers below share is defined above the AST-context
+  // classifier (see the hoist comment there).
   const regexEvaluator = new RegexEvaluator({}, writeRegexTelemetry);
   let regexViolations: Violation[] = [];
   const regexTimeouts: RuleTimeoutOutcome[] = [];
@@ -674,9 +750,10 @@ export async function runCompiledRules(
         timeoutMode: effectiveTimeoutMode,
         repoRoot: repoRoot ?? cwd,
         // Prop 310 § Design 8 — a file-scoped requirement reads the same bytes
-        // the lint is judging (the index under `--staged`, the worktree
-        // otherwise). Undefined outside staged mode ⇒ worktree read.
-        readStrategy: stagedReadStrategy,
+        // the lint is judging (the index under `--staged`, HEAD under the
+        // branch-vs-base scope, the worktree otherwise). Undefined outside both
+        // blob modes ⇒ worktree read.
+        readStrategy: blobReadStrategy,
       },
       ruleEventCallback,
     );
@@ -704,7 +781,7 @@ export async function runCompiledRules(
     try {
       const workingDirectory = repoRoot ?? cwd;
       // Defined once above both dispatchers — see the hoist comment there.
-      const readStrategy = stagedReadStrategy;
+      const readStrategy = blobReadStrategy;
 
       astViolations = await applyAstRulesToAdditions(
         ruleCtx,
@@ -716,9 +793,13 @@ export async function runCompiledRules(
         readStrategy,
       );
     } catch (err) {
-      // STAGED_READ_FAILED must propagate — the pre-commit guarantee depends
-      // on surfacing staged-read failures rather than silently falling back.
-      if (err instanceof TotemError && err.code === 'STAGED_READ_FAILED') {
+      // STAGED_READ_FAILED and HEAD_READ_FAILED must propagate — the pre-commit
+      // and pre-push guarantees depend on surfacing a failed blob read rather
+      // than silently falling back to the worktree.
+      if (
+        err instanceof TotemError &&
+        (err.code === 'STAGED_READ_FAILED' || err.code === 'HEAD_READ_FAILED')
+      ) {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -811,8 +892,10 @@ export async function runCompiledRules(
   // Computed once, reused across all output formats.
   //
   // mmnto-ai/totem#2181 — engine-type advisory split. `totem lint` runs only
-  // .totem/compiled-rules.json, and every rule there is a frozen compiled lesson
-  // (un-recompilable under the standing rule-compilation freeze). The regex engine
+  // .totem/compiled-rules.json; every LEGACY rule there is a frozen compiled lesson
+  // (un-recompilable while the legacy compile path stays parked under the
+  // `rule-compilation` freeze entry), and since the S6 regeneration the floor's
+  // rows are lowered from rule records (mmnto-ai/totem#3062). The regex engine
   // is the false-positive flood that forced `--no-verify` on every #2179 push; the
   // ast/ast-grep family is the structural/precision class that earns hard
   // enforcement. Demote the whole regex class to advisory — printed, excluded from
@@ -822,23 +905,26 @@ export async function runCompiledRules(
   //
   // mmnto-ai/totem#2183 — the durable provenance/ruleClass marker has now
   // landed, so `ruleClass` is the authoritative hard-tier discriminator when
-  // present (spine-minted rules). `isHardEngine` survives ONLY as the legacy
+  // present (spine-minted rules). `isHardEngine` survives ONLY as the tier
   // fallback for un-stamped rules: a regex engine OR a legacy rule with no
   // `engine` field falls to advisory — matching rule-engine.ts's `r.engine ===
   // 'regex' || !r.engine` convention, where a missing engine is treated AS
   // regex (gemini / greptile #2182). The schema ⟺ invariant (compiler-schema.ts)
-  // guarantees a minted rule always carries `ruleClass`, so this proxy branch is
-  // reachable by legacy rules alone — demoted from a legitimacy signal to a
-  // legacy tier-display fallback (#2181 engine-type proxy retired). ADR-110
+  // guarantees a stamped rule always carries `ruleClass`, so this proxy branch is
+  // reachable by un-stamped rules alone: every legacy rule and, since the S6
+  // regeneration (D3 (a): a lowered row carries no stamp), the record-built rows
+  // — demoted from a legitimacy signal to a tier-display fallback (#2181 engine-type proxy retired). ADR-110
   // pre-scoring: no Gate-1 legitimacy decision reads engine-type.
+  //
+  // mmnto-ai/totem#3035 — the tier + severity gate (hard tier AND error, a
+  // missing severity reading as error) now lives in ONE core predicate,
+  // `isBlockingRule`, shared with `totem rule list --blocking`, so the two can
+  // never disagree about which rules block. `isHardEngine` stays local for the
+  // frozen-lesson wording below.
+  const { isBlockingRule, isRecordPathRule } = await import('@mmnto/totem');
   const isHardEngine = (v: Violation): boolean =>
     v.rule.engine === 'ast' || v.rule.engine === 'ast-grep';
-  const hardTier = (v: Violation): boolean =>
-    v.rule.ruleClass != null ? v.rule.ruleClass === 'hard' : isHardEngine(v);
-  // `hardTier` replaces the hard-tier discriminator ONLY — the severity gate is
-  // unchanged (error blocks, warning doesn't): blocking = hard tier AND error.
-  const isBlocking = (v: Violation): boolean =>
-    hardTier(v) && (v.rule.severity ?? 'error') === 'error';
+  const isBlocking = (v: Violation): boolean => isBlockingRule(v.rule);
   const errors = violations.filter(isBlocking);
   const warnings = violations.filter((v) => !isBlocking(v));
   // Whether any non-blocking finding is a frozen-lesson regex-class rule (regex, or a
@@ -846,12 +932,15 @@ export async function runCompiledRules(
   // frozen-lesson wording in BOTH the text note and the SARIF summary, so an
   // ast-warning-only run is never mislabeled as frozen-lesson (gemini/greptile #2182).
   //
-  // mmnto-ai/totem#2183 — restrict to LEGACY (un-stamped) rules: a minted
-  // `ruleClass:'advisory'` rule is a real spine stamp, NOT a frozen-lesson
-  // demotion, so it must not be labeled frozen-lesson in user-facing output
-  // (codex fold 2). `ruleClass == null` is the legacy discriminator.
+  // mmnto-ai/totem#2183 — restrict to LEGACY rules: a minted `ruleClass:'advisory'`
+  // rule is a real spine stamp, NOT a frozen-lesson demotion, so it must not be
+  // labeled frozen-lesson in user-facing output (codex fold 2). Since the S6
+  // regeneration a record-built row is un-stamped too (D3 (a)) but is served by
+  // its record, not demoted under the freeze, so it is excluded by core's own
+  // record-path predicate: `ruleClass == null && !isRecordPathRule` is the legacy
+  // discriminator (falsification read 2 on the regeneration, F11).
   const hasFrozenLessonAdvisory = warnings.some(
-    (v) => v.rule.ruleClass == null && !isHardEngine(v),
+    (v) => v.rule.ruleClass == null && !isRecordPathRule(v.rule) && !isHardEngine(v),
   );
 
   // Convert to unified findings model once (ADR-071)
@@ -968,7 +1057,7 @@ export async function runCompiledRules(
         // present, else a regex-free warning list is mislabeled (gemini #2182).
         if (hasFrozenLessonAdvisory) {
           lines.push(
-            '_Advisory — printed for awareness, excluded from the exit code. Frozen-lesson (regex) rules are sensed-not-enforced under the rule-compilation freeze (mmnto-ai/totem#2181); PR review is the real sensor._',
+            '_Advisory — printed for awareness, excluded from the exit code. Frozen-lesson (regex) rules — the legacy rows — are sensed-not-enforced: the linter demotes the regex class to advisory (mmnto-ai/totem#2181), and the legacy compile that produced them stays parked (the `rule-compilation` freeze entry); PR review is the real sensor._',
           );
         }
         for (const v of warnings) {

@@ -715,8 +715,14 @@ export const TotemConfigSchema = z.object({
   /** Optional: doctor stale-rule advisory thresholds (mmnto-ai/totem#1483) */
   doctor: DoctorConfigSchema.optional(),
 
-  /** Optional: pilot mode — warn-only hooks during initial adoption.
-   *  `true` uses defaults (14 days / 50 pushes). Object form overrides thresholds. */
+  /** Optional: pilot mode. This KEY is read by nothing at runtime today: the pilot tier
+   *  of the action gates is set by the CLI flag `--pilot` at `totem init --gates` or
+   *  `totem gate install` time, not by this key, and the git hooks read neither
+   *  (mmnto-ai/totem#2815). `totem init --pilot` writes `true` into a yaml or toml
+   *  config it generates (not yet into a generated totem.config.ts,
+   *  mmnto-ai/totem#3083). `true`, or an object with `maxDays` / `maxPushes`: the limits are read
+   *  by nothing yet, and `.totem/pilot-state.json` records the window's start, a push
+   *  count and a violations list. */
   pilot: z
     .union([
       z.boolean(),
@@ -738,10 +744,42 @@ export const TotemConfigSchema = z.object({
        *  grounded on an issue, or on a design record bound with `totem spec --from
        *  <record>` — whose subject carries the shape the command promises; a
        *  free-text topic run, and any artifact written before the rule, read as
-       *  not-evidence. Agents are auto-detected and enforced at strict level regardless
-       *  of this setting. The tier is rendered into the hook at install, so re-run
-       *  `totem hook install --force` after changing it (mmnto-ai/totem#2692). */
-      tier: z.enum(['strict', 'standard']).default('standard'),
+       *  not-evidence. The tier governs EVERY shell, an AI agent's included: an
+       *  agent shell arms the strict tier on a standard-tier install only when
+       *  `agentArming` below says so (mmnto-ai/totem#3130). The tier is rendered
+       *  into the hook at install, so re-run `totem hook install --force` after
+       *  changing it (mmnto-ai/totem#2692).
+       *
+       *  ABSENT ⇒ `'standard'`, applied by every reader — and deliberately NOT a
+       *  schema default (mmnto-ai/totem#3130, the leg's finding): a default here
+       *  made any `hooks` block at all parse WITH a tier, so a block carrying only
+       *  `legsOwed`, `shield` or `agentArming` PINNED the tier to standard, and a
+       *  bare or forced re-render then silently downgraded a hook installed with
+       *  `--strict` — the downgrade mmnto-ai/totem#2753 ruled against. Only a
+       *  declared tier pins one; "nobody said" stays representable. It follows
+       *  that stepping DOWN from a declared `'strict'` is a declaration too: write
+       *  `'standard'` (or install with `--standard`); deleting the line and
+       *  re-rendering, with or without `--force`, leaves the installed hooks at
+       *  the tier they declare. */
+      tier: z.enum(['strict', 'standard']).optional(),
+
+      /** Whether an AI-agent shell arms the STRICT tier on a repository whose
+       *  `tier` is `'standard'` (mmnto-ai/totem#3130, designed with
+       *  mmnto-ai/totem#3042). `'strict'`: a shell carrying an agent marker —
+       *  `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_AGENT`,
+       *  `CLAUDE_VERSION` (Claude Code), `CURSOR_TRACE_ID` (Cursor),
+       *  `ANTIGRAVITY_AGENT` (Antigravity) or `TOTEM_SELF_AGENT` (any seat that
+       *  declares itself per shell) — runs the strict arms (the spec-evidence gate
+       *  at commit; `doctor --strict`, the review gate and the blocking legs gate
+       *  at push) while a human's shell keeps the pinned tier. `'off'`: every
+       *  shell follows the pinned tier. ABSENT ⇒ `'off'`, and deliberately not a
+       *  schema default: `totem doctor`'s Agent Arming row tells an unset key
+       *  from a declared `'off'` and warns when it is unset on a repository
+       *  with registered seats. Rendered into the hooks at install
+       *  (`TOTEM_HOOK_AGENT_ARMING`), so re-run `totem hook install --force`
+       *  after changing it. A repository that wants every shell strict sets
+       *  `tier: 'strict'` instead. */
+      agentArming: z.enum(['off', 'strict']).optional(),
 
       /** The judgment-dense path floor `totem legs gate` judges a push against
        *  (mmnto-ai/totem#2698). A changed file matching any of these globs owes
@@ -784,6 +822,27 @@ export const TotemConfigSchema = z.object({
            *  `--advisory` option inside the gate: the lines are composed once and
            *  only the exit code follows the knob. */
           enforce: z.enum(['block', 'advisory']).optional(),
+        })
+        .default({}),
+
+      /** The shield gate's OWN exit knob (mmnto-ai/totem#2525). Read at RUN
+       *  time by `totem review --gate` — the run loads this config itself, so
+       *  setting it needs no `totem hook install --force`. `'advisory'`: every
+       *  failure raised after the config is loaded exits 0, printing the same
+       *  error text plus one `hooks.shield.enforce` line. `'advisory-when-legged'`:
+       *  the same, only when `totem legs gate` derives evidence for HEAD (a
+       *  legs-owed push with an accepted deposit); otherwise the failure stands.
+       *  Under this value only, the run also prints the legs gate's own
+       *  corrupt-deposit sensor rows, which the derivation prints rather than
+       *  drops. `'block'`: the explicit spelling of the default — a failure
+       *  exits non-zero, plus the line. It does NOT arm a standard-tier
+       *  install: the managed hook invokes the shield only on the strict tier
+       *  and agent seats, unlike `legsOwed.enforce: 'block'`. ABSENT ⇒ a
+       *  `--gate` run prints and exits as before (no line, the outcome
+       *  propagates untouched). */
+      shield: z
+        .object({
+          enforce: z.enum(['block', 'advisory', 'advisory-when-legged']).optional(),
         })
         .default({}),
     })

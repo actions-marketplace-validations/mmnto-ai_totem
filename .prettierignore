@@ -36,6 +36,10 @@ spikes/spine-adopt/wazero-probe/artifacts/
 # the K8 parser-control fixtures and the K3 capture are sha256-pinned copies verified at run time —
 # a prettier rewrap of the chain JSON or the YAML reads as tamper against the pin
 spikes/spine-adopt/seed/controls/
+# The census corpus pin (`spikes/spine-adopt/seed/CORPUS-PIN.md`): byte copies of the four shipped
+# corpora and one corpus fixture at the pin commit, compared blob-for-blob by verify-records — a
+# formatter rewrite would break the pin (same class as `.totem/compiled-rules.json` above).
+spikes/spine-adopt/seed/corpus/
 spikes/spine-adopt/egg-probe/artifacts/
 spikes/serena-pilot/artifacts/
 
@@ -47,3 +51,8 @@ spikes/serena-pilot/artifacts/
 # formatter rewrite is churn on evidence, and without this line every seat would have to format an emitted
 # record before every push.
 .totem/artifacts/legs/
+
+# Gate (5) migration (operations-local/gate5/): the frozen manifest copy is the strategy freeze's
+# own bytes (sha256 2263305c, LF-pinned there); a formatter rewrite would break the identity the
+# harness and the scorer check (same class as .totem/spine/ above).
+operations-local/gate5/manifest-*.json

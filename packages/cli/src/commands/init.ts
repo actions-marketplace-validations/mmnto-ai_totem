@@ -34,7 +34,6 @@ import {
   agentsFloorBlockFor,
   agentsFloorMarkerPositions,
   AI_PROMPT_BLOCK,
-  CLAUDE_PRETOOLUSE_ENTRY,
   CLAUDE_PREWRITESHIELD,
   CLAUDE_PREWRITESHIELD_ENTRY,
   CLAUDE_SESSION_START,
@@ -60,6 +59,8 @@ import {
   renderAgentsFloorScaffold,
   SKILL_MARKER_END,
   SKILL_MARKER_START,
+  SKILL_TWIN_ROOTS,
+  type SkillTwinRoot,
   TOTEM_FILE_END,
   TOTEM_FILE_MARKER,
 } from './init-templates.js';
@@ -444,19 +445,8 @@ export async function installGeminiHooks(cwd: string): Promise<HookInstallerResu
 // ParsedSettings / ClaudeHooksKey types) lives in host-hooks.js — the
 // namespace-neutral install primitive shared by gate-install, init, and
 // later Prop 257 (PR-C, mmnto-ai/totem#2048). The Totem-specific
-// idempotency probes (hasTotemShield, etc.) and the per-lifecycle scaffold
+// idempotency probes (hasPreWriteShield, etc.) and the per-lifecycle scaffold
 // wrappers stay here.
-
-/** Check whether a hook entry already contains a totem review/shield reference. */
-function hasTotemShield(entry: z.infer<typeof HookCommandSchema>): boolean {
-  if (typeof entry === 'string')
-    return entry.includes('totem review') || entry.includes('totem shield');
-  return (
-    entry.command.includes('totem review') ||
-    entry.command.includes('totem shield') ||
-    entry.command.includes('shield-gate')
-  );
-}
 
 /** Check whether a hook entry already contains a PreWriteShield reference. */
 function hasPreWriteShield(entry: z.infer<typeof HookCommandSchema>): boolean {
@@ -479,23 +469,11 @@ function sessionStartHas(
 }
 
 /**
- * Merge Totem hooks into .claude/settings.local.json without overwriting
- * existing user-defined hooks. Installs the Bash matcher for shield-gate.
- */
-export function scaffoldClaudeHooks(filePath: string): ScaffoldOutcome {
-  return mergeClaudeHooksKey(filePath, 'PreToolUse', CLAUDE_PRETOOLUSE_ENTRY, (parsed) =>
-    preToolUseHasMatcher(parsed, 'Bash', hasTotemShield),
-  );
-}
-
-/**
  * Merge the PreWriteShield hook into .claude/settings.json (committed,
  * team-level) without overwriting existing user-defined hooks. Installs
  * the Write|Edit matcher for write-time xrepo-qualify-refs enforcement.
- *
- * Distinct from scaffoldClaudeHooks: that targets settings.local.json
- * (per-developer environment safety); this targets settings.json
- * (team-level governance, sealed at mmnto-ai/totem-strategy#145).
+ * It targets settings.json (team-level governance, sealed at
+ * mmnto-ai/totem-strategy#145), not the per-developer settings.local.json.
  */
 export function scaffoldClaudeWriteShield(filePath: string): ScaffoldOutcome {
   return mergeClaudeHooksKey(filePath, 'PreToolUse', CLAUDE_PREWRITESHIELD_ENTRY, (parsed) =>
@@ -579,55 +557,129 @@ async function installClaudeHooks(
   });
 
   // 5. Distribute session-utility skills (mmnto-ai/totem#1890 Phase C
-  //    slice 3). Marker-based replace: fresh repos get the canonical
-  //    content; refreshes replace the inside-marker section while
-  //    preserving user customizations below the end marker.
-  //
-  //    scaffoldClaudeSkill's native action union ('created' | 'refreshed' |
-  //    'unchanged' | 'preserved') is mapped onto the existing
-  //    HookInstallerResult union for installer summary compatibility:
-  //    refreshed → 'merged' (file mutated), unchanged → 'exists' (no-op),
-  //    preserved → 'skipped' (user content protected).
-  for (const skill of DISTRIBUTED_CLAUDE_SKILLS) {
-    const skillPath = path.join(cwd, '.claude', 'skills', skill.name, 'SKILL.md');
-    const skillRelative = `.claude/skills/${skill.name}/SKILL.md`;
-    const skillResult = scaffoldClaudeSkill(skillPath, skill.content, {
-      force: opts?.forceSkillRefresh === true,
-    });
+  //    slice 3) to `.claude/skills/`. The vendor-neutral `.agents/skills/`
+  //    twin is written by initCommand's own step, independent of which
+  //    tools were detected (mmnto-ai/totem#2788, mmnto-ai/totem#2899).
+  results.push(...(await distributeClaudeSkills(cwd, ['.claude'], opts)));
 
-    // Per W3.5 (mmnto-ai/totem#2008): the per-file warn fires ONLY on the
-    // no-marker suppression path. Marker-bearing refreshes (which ride the
-    // normal `refreshed`/`unchanged` path) emit no warning — keeps the
-    // signal-to-noise discipline tight (locked by invariant 8 in the spec).
-    if (skillResult.forceSuppressed === true) {
-      const { log } = await import('../ui.js');
-      log.warn(
-        'Totem',
-        `Force-overwriting ${skillRelative}: no canonical markers found, user content overwritten`,
-      );
-    }
+  return results;
+}
 
-    const mappedAction: HookInstallerResult['action'] =
-      skillResult.action === 'created'
-        ? 'created'
-        : skillResult.action === 'refreshed'
-          ? 'merged'
-          : skillResult.action === 'unchanged'
-            ? 'exists'
-            : 'skipped';
+// The root list `SKILL_TWIN_ROOTS` lives in init-templates.ts beside the skill
+// constants, because eject reads the same list (mmnto-ai/totem#2899): the
+// `.claude/skills/` copy is written by the Claude installer, the
+// vendor-neutral `.agents/skills/` twin by a step of its own whenever the init
+// cwd carries an `.agents/` directory, whichever tools were detected. Before
+// this, init wrote only the `.claude` copy and left a consumer's twin on the
+// previous text; two liquid-city syncs found the drift by `cmp` and
+// hand-copied the twin forward.
+
+/**
+ * Distribute every session-utility skill (mmnto-ai/totem#1890 Phase C slice
+ * 3). Marker-based replace: fresh repos get the canonical content; refreshes
+ * replace the inside-marker section while preserving user customizations
+ * below the end marker.
+ *
+ * scaffoldClaudeSkill's native action union ('created' | 'refreshed' |
+ * 'unchanged' | 'preserved') is mapped onto the existing HookInstallerResult
+ * union for installer summary compatibility: refreshed → 'merged' (file
+ * mutated), unchanged → 'exists' (no-op), preserved → 'skipped' (user content
+ * protected). One row per file written, so the summary names the `.agents`
+ * twin beside its `.claude` sibling; when the repository has no `.agents/`
+ * directory a single 'skipped' row says the twins were not written.
+ */
+export async function distributeClaudeSkills(
+  cwd: string,
+  roots: readonly SkillTwinRoot[] = SKILL_TWIN_ROOTS,
+  opts?: { forceSkillRefresh?: boolean },
+): Promise<HookInstallerResult[]> {
+  const results: HookInstallerResult[] = [];
+  // The twin root is opt-in by the presence of an `.agents/` DIRECTORY at the
+  // init cwd — every surface init writes is anchored at the cwd, not at the
+  // git root, so init is run from the repository root. A missing directory is
+  // one disclosed row, and an `.agents` that is not a directory is one
+  // disclosed row too, rather than four write errors behind an "Init
+  // complete".
+  const agentsPath = path.join(cwd, '.agents');
+  // Guarded: initCommand has no catch, and every other skill IO in this file
+  // preserves rather than aborts init mid-flight; an unreadable `.agents`
+  // (EPERM, a TOCTOU remove) reads as "not a usable directory" and takes the
+  // disclosed non-directory row below.
+  let agentsIsDir = false;
+  // totem-context: intentional cleanup — a probe, not a write; the failure is
+  // disclosed as the non-directory row below rather than aborting init
+  try {
+    agentsIsDir = fs.statSync(agentsPath).isDirectory();
+    // totem-context: intentional cleanup — see directive above the try; dual placement so the rule fires on either the catch-keyword line or the catch-body line.
+  } catch {
+    agentsIsDir = false;
+  }
+  const writeTwin = roots.includes('.agents') && agentsIsDir;
+  if (roots.includes('.agents') && !writeTwin) {
     results.push({
-      file: skillRelative,
-      action: mappedAction,
-      ...(skillResult.forceSuppressed === true
-        ? {
-            summaryActionOverride:
-              'Force-overwritten: no canonical markers found, user content overwritten',
-          }
-        : {}),
-      ...(skillResult.err ? { err: skillResult.err } : {}),
+      file: '.agents/skills/ (twins)',
+      action: 'skipped',
+      summaryActionOverride: fs.existsSync(agentsPath)
+        ? 'Skipped: .agents at the init cwd is not a directory — the skill twins were not written'
+        : 'Skipped: no .agents/ directory at the init cwd — the skill twins are written only where that directory exists',
     });
   }
+  for (const skill of DISTRIBUTED_CLAUDE_SKILLS) {
+    for (const root of roots) {
+      if (root === '.agents' && !writeTwin) continue;
+      const skillPath = path.join(cwd, root, 'skills', skill.name, 'SKILL.md');
+      const skillRelative = `${root}/skills/${skill.name}/SKILL.md`;
+      const skillResult = scaffoldClaudeSkill(skillPath, skill.content, {
+        force: opts?.forceSkillRefresh === true,
+      });
 
+      // Per W3.5 (mmnto-ai/totem#2008): the per-file warn fires ONLY on the
+      // no-marker suppression path. Marker-bearing refreshes (which ride the
+      // normal `refreshed`/`unchanged` path) emit no warning — keeps the
+      // signal-to-noise discipline tight (locked by invariant 8 in the spec).
+      if (skillResult.forceSuppressed === true) {
+        const { log } = await import('../ui.js');
+        log.warn(
+          'Totem',
+          `Force-overwriting ${skillRelative}: no canonical markers found, user content overwritten`,
+        );
+      }
+
+      const mappedAction: HookInstallerResult['action'] =
+        skillResult.action === 'created'
+          ? 'created'
+          : skillResult.action === 'refreshed'
+            ? 'merged'
+            : skillResult.action === 'unchanged'
+              ? 'exists'
+              : 'skipped';
+      // The summary renderer labels a Claude installer row "Scaffolded Claude
+      // Code hook"; the twin is neither Claude's nor a hook, so its rows carry
+      // their own label (the disclosed-override path the renderer already
+      // prints for created, merged, skipped and exists rows).
+      const twinLabel: string | undefined =
+        root === '.agents'
+          ? mappedAction === 'created'
+            ? 'Scaffolded vendor-neutral skill twin (.agents/skills)'
+            : mappedAction === 'merged'
+              ? 'Refreshed vendor-neutral skill twin (.agents/skills)'
+              : undefined
+          : undefined;
+      results.push({
+        file: skillRelative,
+        action: mappedAction,
+        ...(skillResult.forceSuppressed === true
+          ? {
+              summaryActionOverride:
+                'Force-overwritten: no canonical markers found, user content overwritten',
+            }
+          : twinLabel !== undefined
+            ? { summaryActionOverride: twinLabel }
+            : {}),
+        ...(skillResult.err ? { err: skillResult.err } : {}),
+      });
+    }
+  }
   return results;
 }
 
@@ -666,7 +718,7 @@ export function scaffoldClaudeSkill(
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      fs.writeFileSync(filePath, canonicalContent, 'utf-8');
+      writeFileAtomicSync(filePath, canonicalContent);
       return { action: 'created' };
     }
 
@@ -681,7 +733,7 @@ export function scaffoldClaudeSkill(
     // `forceSuppressed` so the caller can surface the destructive event.
     if (existingStart === -1 || existingEnd === -1 || existingStart > existingEnd) {
       if (options?.force === true) {
-        fs.writeFileSync(filePath, canonicalContent, 'utf-8');
+        writeFileAtomicSync(filePath, canonicalContent);
         return { action: 'refreshed', forceSuppressed: true };
       }
       return {
@@ -708,7 +760,7 @@ export function scaffoldClaudeSkill(
       return { action: 'unchanged' };
     }
 
-    fs.writeFileSync(filePath, merged, 'utf-8');
+    writeFileAtomicSync(filePath, merged);
     return { action: 'refreshed' };
     // totem-context: intentional cleanup — preserve user's skill file on any IO failure rather than aborting init mid-flight; mirrors scaffoldFile's failure posture
   } catch (err) {
@@ -1298,6 +1350,136 @@ interface InitSummaryEntry {
 }
 
 /**
+ * Totem's own local state (mmnto-ai/totem#3004): regenerable, never meant to be
+ * committed, written under the configured `totemDir` (`.totem` by default). The
+ * MCP tool hints are judged over tracked content, so `totem init` ignores this
+ * state to make that designation mechanical in a consumer's repository.
+ */
+const TOTEM_LOCAL_STATE_FILES = [
+  'ledger/',
+  'cache/',
+  'temp/',
+  '*.jsonl',
+  'sync.lock',
+  'sync.lock.*',
+  'index-manifest.json',
+  'installed-packs.json',
+  'review-extensions.txt',
+] as const;
+
+/**
+ * The `.gitignore` patterns for Totem's local state under `totemDir`, already
+ * normalised the way `normalizeTotemDir` spells it (forward slashes, no leading
+ * `./`, no trailing slash) and already accepted by {@link isPlainIgnoreDir}, so
+ * every pattern is scoped by a directory of Totem's own.
+ */
+export function totemLocalStateIgnores(totemDir = '.totem'): string[] {
+  return TOTEM_LOCAL_STATE_FILES.map((file) => `${totemDir}/${file}`);
+}
+
+/** The default-directory patterns, pinned by the tests and named in the README. */
+export const TOTEM_LOCAL_STATE_IGNORES = totemLocalStateIgnores('.totem');
+
+/**
+ * A directory name that can be written into `.gitignore` as it is and scopes the
+ * patterns to Totem's own files: plain path segments, no `.` or `..` segment,
+ * none of gitignore's own pattern characters (`#` would make the line a comment,
+ * `!` a re-inclusion, `*`, `?`, `[`, `]` and `\` a glob). `.` is refused on
+ * purpose: with the repository root as the state directory, `cache/`, `temp/`
+ * and `*.jsonl` would name the project's own files, not Totem's. The config
+ * schema admits all of these; the ignore writer does not.
+ */
+function isPlainIgnoreDir(dir: string): boolean {
+  return (
+    /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(dir) &&
+    dir.split('/').every((segment) => segment !== '.' && segment !== '..')
+  );
+}
+
+/**
+ * Write Totem's `.gitignore` entries idempotently: `.lancedb/`, then the secrets
+ * file and the local-state patterns of {@link totemLocalStateIgnores} for the
+ * default `.totem` directory and, when the configured `totemDir` differs, for
+ * that directory beside it — `add-secret` and the installed session-start hooks
+ * write under `.totem/` whatever the config names (mmnto-ai/totem#3015), so the
+ * default lines always ride. One read and one atomic write (the Tenet 4 user-file contract: a torn
+ * write would lose the project's own rules). An existing file gains only the
+ * lines it lacks (exact trimmed-line match), appended at the end, under a
+ * `# Totem` header when the file has none; an entry whose exact `!` line is
+ * present is the project's choice and is not written over it; every other line
+ * is left untouched. No `.gitignore` → one is created with all of them.
+ */
+export function ensureTotemGitignore(cwd: string, totemDir = '.totem'): InitSummaryEntry[] {
+  const summary: InitSummaryEntry[] = [];
+  const gitignorePath = path.join(cwd, '.gitignore');
+
+  const dirs = ['.totem'];
+  if (totemDir !== '.totem') {
+    if (isPlainIgnoreDir(totemDir)) {
+      dirs.push(totemDir);
+    } else {
+      summary.push({
+        file: '.gitignore',
+        action: `Skipped the local-state lines for totemDir '${totemDir}' — not a plain directory name (segments of letters, digits, '.', '_' or '-', and neither the repository root nor a '.' or '..' segment); the default .totem/ lines were written`,
+      });
+    }
+  }
+  const secretsEntryOf = (dir: string): string => `${dir}/secrets.json`;
+
+  if (!fs.existsSync(gitignorePath)) {
+    // No .gitignore exists yet — create one with every Totem entry
+    const entries = [
+      '.lancedb/',
+      ...dirs.flatMap((dir) => [secretsEntryOf(dir), ...totemLocalStateIgnores(dir)]),
+    ];
+    writeFileAtomicSync(gitignorePath, `# Totem\n${entries.join('\n')}\n`);
+    summary.push({
+      file: '.gitignore',
+      action: `Created with ${entries.join(', ')} exclusions`,
+    });
+    return summary;
+  }
+
+  const current = fs.readFileSync(gitignorePath, 'utf-8');
+  const present = new Set(current.split(/\r?\n/).map((line) => line.trim()));
+  // An exact re-inclusion line is the project's choice: the exclusion is not written over it.
+  const wanted = (entry: string): boolean => !present.has(entry) && !present.has(`!${entry}`);
+
+  const additions: string[] = [];
+  // The vector store: any mention counts (the substring check predates this fold, kept as it was).
+  if (!current.includes('.lancedb')) {
+    additions.push('.lancedb/');
+    summary.push({ file: '.gitignore', action: 'Added .lancedb/ exclusion' });
+  }
+  const missing: string[] = [];
+  for (const dir of dirs) {
+    // The secrets file: `add-secret` appends the `.totem/` line itself after every
+    // write; this is the same line ahead of time, plus the configured directory's.
+    const secretsEntry = secretsEntryOf(dir);
+    if (wanted(secretsEntry)) {
+      additions.push(secretsEntry);
+      summary.push({ file: '.gitignore', action: `Added ${secretsEntry} exclusion` });
+    }
+    missing.push(...totemLocalStateIgnores(dir).filter(wanted));
+  }
+  if (missing.length > 0) {
+    additions.push(...missing);
+    summary.push({
+      file: '.gitignore',
+      action: `Added Totem local-state exclusions: ${missing.join(', ')}`,
+    });
+  }
+  if (additions.length === 0) return summary;
+
+  const separator = current.length === 0 || current.endsWith('\n') ? '' : '\n';
+  // One header for the block, only when the file has none; a blank line sets it
+  // off from the project's own rules.
+  const header = present.has('# Totem') ? '' : `${current.length === 0 ? '' : '\n'}# Totem\n`;
+  writeFileAtomicSync(gitignorePath, `${current}${separator}${header}${additions.join('\n')}\n`);
+  return summary;
+}
+
+/**
  * Resolve the AI-tool selection prompt's answer. Anything that is not an explicit
  * `none` / `select` is the Enter default, `all` — which is also the answer the
  * non-interactive path takes without raising the prompt (mmnto-ai/totem#2601).
@@ -1309,10 +1491,60 @@ export function resolveToolSelection(answer: string): 'all' | 'none' | 'select' 
   return 'all';
 }
 
+/** The one prompt `totem init` raises for the arming key (mmnto-ai/totem#3130). */
+export const AGENT_ARMING_PROMPT =
+  '\nArm the strict tier in AI-agent shells? A human keeps the standard tier; a shell carrying an agent marker (Claude Code, Cursor, Antigravity, or any seat exporting TOTEM_SELF_AGENT) gets the spec-evidence, legs and review gates. Writes hooks.agentArming: strict (y/N): ';
+
+/**
+ * The `hooks` keys a `totem init` run declares into the config it GENERATES
+ * (mmnto-ai/totem#3130), decided in one place so the decision is testable with a
+ * fake readline. `--strict` declares the tier and makes every shell strict, so an
+ * arming flag beside it is reported as moot and not written; `--agent-arming`
+ * declares the arming without the prompt; `--bare` installs no git hooks, so it
+ * never asks; an interactive run asks once, and only `y` or `yes` (trimmed, any
+ * case) declares the key; a non-interactive run leaves it unset and says so.
+ * `say` is where the two disclosure lines go (init's dim log).
+ */
+export async function resolveInitHooksKeys(
+  options: { strict?: boolean; agentArming?: boolean; bare?: boolean; interactive: boolean },
+  rl: { question: (prompt: string) => Promise<string> },
+  say: (line: string) => void,
+): Promise<{ tier?: 'strict'; agentArming?: 'strict' }> {
+  const keys: { tier?: 'strict'; agentArming?: 'strict' } = {};
+  if (options.strict) {
+    keys.tier = 'strict';
+    if (options.agentArming) {
+      say(
+        '--agent-arming is moot under --strict (every shell is strict); hooks.agentArming is not written.',
+      );
+    }
+    return keys;
+  }
+  if (options.agentArming) {
+    keys.agentArming = 'strict';
+    return keys;
+  }
+  if (options.bare) return keys;
+  if (options.interactive) {
+    const answer = (await rl.question(AGENT_ARMING_PROMPT)).trim().toLowerCase();
+    if (answer === 'y' || answer === 'yes') keys.agentArming = 'strict';
+    return keys;
+  }
+  say(
+    'Non-interactive mode — hooks.agentArming left unset (an AI-agent shell follows the pinned tier); pass --agent-arming to arm it.',
+  );
+  return keys;
+}
+
 export async function initCommand(options?: {
   bare?: boolean;
   pilot?: boolean;
   strict?: boolean;
+  /** Write `hooks.agentArming: 'strict'` into the generated config without the
+   *  prompt (mmnto-ai/totem#3130): an AI-agent shell then arms the strict tier
+   *  while a human's shell keeps the pinned tier. Moot under `--strict`, which
+   *  makes every shell strict, and skipped with a line saying so. */
+  agentArming?: boolean;
   global?: boolean;
   /** Force-overwrite distributed skill files lacking canonical markers
    *  (W3.5, mmnto-ai/totem#2008). Default behavior preserves user-authored
@@ -1400,6 +1632,14 @@ export async function initCommand(options?: {
     const os = await import('node:os');
     const { log } = await import('../ui.js');
     const { CONFIG_FILES } = await import('../utils.js');
+    // The global profile writes no project config, state file or action gate, so the
+    // pilot flag has nothing to reach here; say so instead of ignoring it silently
+    // (mmnto-ai/totem#2815).
+    if (options?.pilot)
+      log.warn(
+        'Totem',
+        '--pilot is ignored with --global: no project config, pilot state or action gate is written by a global profile (mmnto-ai/totem#2815).',
+      );
 
     const globalDir = path.join(options._homeDir ?? os.homedir(), '.totem');
 
@@ -1492,6 +1732,10 @@ export default {
   // guarded site logs the default it took.
   const interactive = process.stdin.isTTY === true && options?.yes !== true;
   const summary: InitSummaryEntry[] = [];
+  /** Whether this run's `--pilot` injection changed the generated config (measured, not assumed). */
+  let pilotKeyWritten = false;
+  /** The exact line the injection appends, so the message quotes the format it wrote. */
+  let pilotLineWritten = 'pilot: true';
 
   try {
     printBanner();
@@ -1620,20 +1864,57 @@ export default {
           finalConfigContent = finalConfigContent.trimEnd() + '\npilot: true\n';
         } else if (configFilename.endsWith('.toml')) {
           finalConfigContent = finalConfigContent.trimEnd() + '\npilot = true\n';
+          pilotLineWritten = 'pilot = true';
         }
+        // Measured: the `.ts` replacement above is anchored on `\n};` at the END of the
+        // file, and the generated totem.config.ts ends with `export default config;`, so
+        // on that format the injection is a no-op today. The message below says which
+        // happened instead of asserting the write (mmnto-ai/totem#2815).
+        pilotKeyWritten = finalConfigContent !== configContent;
       }
 
-      // Inject hooks.tier into the generated config when --strict is set
-      if (options?.strict) {
-        if (configFilename.endsWith('.ts')) {
-          finalConfigContent = finalConfigContent.replace(
-            /\n};\s*$/,
-            "\n\n  hooks: { tier: 'strict' },\n};\n",
-          );
-        } else if (configFilename.endsWith('.yaml') || configFilename.endsWith('.yml')) {
-          finalConfigContent = finalConfigContent.trimEnd() + '\nhooks:\n  tier: strict\n';
-        } else if (configFilename.endsWith('.toml')) {
-          finalConfigContent = finalConfigContent.trimEnd() + '\n\n[hooks]\ntier = "strict"\n';
+      // The `hooks` keys this run declares (mmnto-ai/totem#3130): the tier when
+      // `--strict` is set, and the agent arming when the operator asks for it — by
+      // flag, or at the prompt below. Composed into ONE `hooks` object by
+      // `injectHooksKeys`, which also lands on the `.ts` format: the replace this
+      // branch used before anchored on a closing brace at END of file, and the
+      // generated totem.config.ts ends with `export default config;`, so `--strict`
+      // was a measured silent no-op there (the `--pilot` shape, mmnto-ai/totem#3083).
+      // Asked here, where the config is generated, because the git hooks render
+      // from the config init writes BEFORE they are installed (mmnto-ai/totem#2692
+      // C1/C7): an answer given after the write would not reach this run's hooks.
+      const hooksKeys = await resolveInitHooksKeys(
+        {
+          strict: options?.strict,
+          agentArming: options?.agentArming,
+          bare: options?.bare,
+          interactive,
+        },
+        rl,
+        (line) => log.dim('Totem', line),
+      );
+      if (hooksKeys.tier !== undefined || hooksKeys.agentArming !== undefined) {
+        const { injectHooksKeys } = await import('./init-templates.js');
+        const injected = injectHooksKeys(finalConfigContent, configFilename, hooksKeys);
+        finalConfigContent = injected.content;
+        const declared = [
+          ...(hooksKeys.tier === undefined ? [] : [`hooks.tier: ${hooksKeys.tier}`]),
+          ...(hooksKeys.agentArming === undefined
+            ? []
+            : [`hooks.agentArming: ${hooksKeys.agentArming}`]),
+        ].join(', ');
+        if (injected.written) {
+          summary.push({
+            file: configFilename,
+            action: `Declared ${declared} (rendered into the git hooks at install; re-run \`totem hook install --force\` after changing it)`,
+          });
+        } else {
+          // Measured, never asserted: a generated file whose tail matches neither
+          // anchor keeps its bytes, and the summary says the keys did NOT land.
+          summary.push({
+            file: configFilename,
+            action: `NOT written: ${declared} — the generated file's tail matched no injection anchor; add the keys by hand`,
+          });
         }
       }
 
@@ -1651,6 +1932,18 @@ export default {
     } else {
       const configName = existingConfig ? path.basename(existingConfig) : 'config';
       log.dim('Totem', `${configName} already exists. Checking reflexes and hooks...`);
+      // The two `hooks` flags write only into a config this run GENERATES; on an
+      // existing config they would otherwise be a silent no-op (mmnto-ai/totem#3130).
+      const hooksFlags = [
+        ...(options?.strict ? ['--strict (hooks.tier)'] : []),
+        ...(options?.agentArming ? ['--agent-arming (hooks.agentArming)'] : []),
+      ];
+      if (hooksFlags.length > 0) {
+        log.dim(
+          'Totem',
+          `${hooksFlags.join(' and ')} write only into a config this command generates; ${configName} is left as it is — set the key in it by hand, then run \`totem hook install --force\` so the hooks re-render.`,
+        );
+      }
     }
 
     // --- Always run: .totem/ directory ---
@@ -1659,14 +1952,48 @@ export default {
     }
 
     // --- Pilot mode initialization ---
+    // The register says what ships (mmnto-ai/totem#2815): the flag sets the pilot tier
+    // of the action gates installed with --gates in THIS run and is read by nothing in
+    // the git hooks; a yaml or toml config generated by this run carries `pilot: true`
+    // (a generated totem.config.ts does not take it today, mmnto-ai/totem#3083; an
+    // existing config is left as it is, see the fresh-install branch above); the state
+    // file records the window's start, a push count and a violations list, which
+    // nothing consumes yet. The message names what this run actually did, measured,
+    // not what the flag is meant to do one day.
     if (options?.pilot) {
-      const { readPilotState } = await import('../utils/pilot.js');
-      readPilotState(totemDir); // initializes pilot-state.json if missing
+      const { readPilotStateWithOutcome } = await import('../utils/pilot.js');
+      // The helper reports what its own read did (present, initialised, or re-initialised
+      // because the file was invalid or could not be read), so the message measures the
+      // outcome at the one place it happens instead of reading the file beside it: a
+      // read beside the helper stopped the run when the file was unreadable, and once
+      // guarded it mislabelled a transient failure as a reset (the bot round of the
+      // register PR).
+      const { outcome: stateOutcome } = readPilotStateWithOutcome(totemDir);
+      const STATE_CLAUSE: Record<typeof stateOutcome, string> = {
+        initialised: '.totem/pilot-state.json initialised',
+        present: '.totem/pilot-state.json already present',
+        'reinitialised-invalid':
+          '.totem/pilot-state.json re-initialised (the existing file was invalid)',
+        'reinitialised-unreadable':
+          '.totem/pilot-state.json re-initialised (the existing file could not be read)',
+      };
+      const STATE_ACTION: Record<typeof stateOutcome, string> = {
+        initialised: 'Initialized pilot state',
+        present: 'Pilot state already present',
+        'reinitialised-invalid': 'Pilot state re-initialized (the existing file was invalid)',
+        'reinitialised-unreadable':
+          'Pilot state re-initialized (the existing file could not be read)',
+      };
+      const configClause = configExists
+        ? 'the existing config is left as it is (pilot: true is written only into a config this command generates)'
+        : pilotKeyWritten
+          ? `${pilotLineWritten} written into the generated config (a key nothing reads yet)`
+          : 'the generated totem.config.ts did not take pilot: true (the injection does not match the generated file, mmnto-ai/totem#3083; the key is read by nothing anyway)';
       log.info(
         'Totem',
-        'Pilot mode enabled (14 days / 50 pushes). Hooks will warn instead of block.',
+        `Pilot flag recorded: ${configClause}; ${STATE_CLAUSE[stateOutcome]}. Today the flag sets the pilot tier of the action gates installed with --gates in this run (a deny prints and exits 0; a gate that cannot be evaluated still blocks). The git hooks are NOT affected (mmnto-ai/totem#2815).`,
       );
-      summary.push({ file: '.totem/pilot-state.json', action: 'Initialized pilot state' });
+      summary.push({ file: '.totem/pilot-state.json', action: STATE_ACTION[stateOutcome] });
     }
 
     const lessonsDir = path.join(totemDir, 'lessons');
@@ -1783,6 +2110,42 @@ export default {
         log.dim('Totem', floor.err);
       }
     }
+
+    // --- Every mode: .gitignore (mmnto-ai/totem#3004) ---
+    // Written here, before the AI-tool installers, the hook installers and the
+    // cursor scan (each of which can throw unhandled), so a failure in any of
+    // them finds Totem's local state already ignored. A bare repository carries
+    // that state too (`totem lint` writes the metrics cache and the telemetry
+    // sink there), so this runs in every mode. The patterns
+    // follow the configured `totemDir` when a config already names one (the
+    // schema defaults and normalises it, so the loaded value is the spelling to
+    // write); a fresh install writes the default `.totem`.
+    let ignoreDir = '.totem';
+    if (existingConfig) {
+      // A config that will not load is the LOUD-default shape the hook installer
+      // takes for the same case (mmnto-ai/totem#2692 A8): the failure is printed
+      // with its cure and carried as a summary row, the default .totem/ lines are
+      // still written, and every verb that needs the config fails on it until it
+      // is fixed and `totem init` is re-run.
+      // totem-context: intentional cleanup — a disclosed fallback to the default directory (the warn and the summary row below), never a silent swallow.
+      try {
+        const { loadConfig } = await import('../utils.js');
+        ignoreDir = (await loadConfig(existingConfig)).totemDir;
+        // totem-context: intentional cleanup — see directive above the try; dual placement so the rule fires on either the catch-keyword line or the catch-body line.
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        const configName = path.basename(existingConfig);
+        log.warn(
+          'Totem',
+          `Could not read totemDir from ${configName} (${detail.split('\n')[0]}); the .gitignore lines name the default .totem/ paths — fix the config and re-run \`totem init\`.`,
+        );
+        summary.push({
+          file: '.gitignore',
+          action: `Could not read totemDir from ${configName} (${detail.split('\n')[0]}) — the default .totem/ lines were written; fix the config and re-run \`totem init\``,
+        });
+      }
+    }
+    summary.push(...ensureTotemGitignore(cwd, ignoreDir));
 
     if (options?.bare) {
       log.info('Totem', 'Skipping AI tool and hook installation for bare mode.');
@@ -1962,6 +2325,25 @@ export default {
         }
       }
 
+      // --- Always run: the vendor-neutral `.agents/skills/` twins
+      //     (mmnto-ai/totem#2788, mmnto-ai/totem#2899). Independent of which
+      //     tools were detected: the surface is read by Gemini CLI, Antigravity,
+      //     Kimi and Codex, so a repository with no Claude surface and an
+      //     `.agents/` directory gets its twins too. Rows without a disclosed
+      //     label (an unchanged twin) stay silent, like the installers' own. ---
+      for (const result of await distributeClaudeSkills(cwd, ['.agents'], {
+        forceSkillRefresh: options?.forceSkillRefresh === true,
+      })) {
+        if (result.err) {
+          log.error(
+            'Totem Error',
+            `Skill twin scaffolding failed for ${result.file}: ${result.err}`,
+          ); // totem-ignore — internal installer error
+        } else if (result.summaryActionOverride) {
+          summary.push({ file: result.file, action: result.summaryActionOverride });
+        }
+      }
+
       // --- Always run: init-distributed prepare wrapper (mmnto-ai/totem#2410 PR-B) ---
       // Scaffold .totem/prepare.cjs (managed, marker + end-marker bounded — a roster
       // member so `totem hook install` drift-repairs it) and wire the consumer's
@@ -2075,31 +2457,6 @@ export default {
 
       // --- Always run: post-merge git hook ---
       await installPostMergeHook(cwd, rl, { interactive });
-
-      // --- Always run: .gitignore ---
-      const gitignorePath = path.join(cwd, '.gitignore');
-      if (fs.existsSync(gitignorePath)) {
-        const gitignore = fs.readFileSync(gitignorePath, 'utf-8');
-        if (!gitignore.includes('.lancedb')) {
-          fs.appendFileSync(gitignorePath, '\n# Totem\n.lancedb/\n');
-          summary.push({ file: '.gitignore', action: 'Added .lancedb/ exclusion' });
-        }
-        // Ensure secrets.json is gitignored (safety net — add-secret also does this)
-        const refreshed = fs.readFileSync(gitignorePath, 'utf-8');
-        const lines = refreshed.split(/\r?\n/);
-        if (!lines.some((line) => line.trim() === '.totem/secrets.json')) {
-          const separator = refreshed.endsWith('\n') ? '' : '\n';
-          fs.writeFileSync(gitignorePath, `${refreshed}${separator}.totem/secrets.json\n`, 'utf-8');
-          summary.push({ file: '.gitignore', action: 'Added .totem/secrets.json exclusion' });
-        }
-      } else {
-        // No .gitignore exists yet — create one with .lancedb/ and secrets entry
-        fs.writeFileSync(gitignorePath, '# Totem\n.lancedb/\n.totem/secrets.json\n', 'utf-8');
-        summary.push({
-          file: '.gitignore',
-          action: 'Created with .lancedb/ and .totem/secrets.json exclusions',
-        });
-      }
 
       // --- Auto-ingest cursor rules (ADR-048) ---
       const { scanCursorInstructions } = await import('@mmnto/totem');

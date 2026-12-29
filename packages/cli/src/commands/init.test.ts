@@ -19,6 +19,33 @@ vi.mock('@mmnto/totem/fs-atomic', async (importOriginal) => {
   }) as typeof actual.writeFileAtomicSync;
   return { ...actual, writeFileAtomicSync };
 });
+// The same seam for node:fs, the shape ecl-gc.test.ts carries: `vi.spyOn` cannot rebind
+// a frozen ESM module-namespace export, so a hoisted control makes the mocked
+// `readFileSync` refuse one named file for as long as its bytes are a given sentinel (an
+// existing file the process cannot read, until an atomic rewrite replaces it) and pass
+// through to the real implementation for everything else. All other fs calls stay real.
+const fsControl = vi.hoisted(() => ({
+  unreadable: null as { suffix: string; whileBytes: string } | null,
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const readFileSync = ((target: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    const armed = fsControl.unreadable;
+    if (
+      armed &&
+      typeof target === 'string' &&
+      target.endsWith(armed.suffix) &&
+      actual.readFileSync(target, 'utf-8') === armed.whileBytes
+    ) {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    }
+    return (actual.readFileSync as (t: fs.PathOrFileDescriptor, ...r: unknown[]) => unknown)(
+      target,
+      ...rest,
+    );
+  }) as typeof actual.readFileSync;
+  return { ...actual, default: actual, readFileSync };
+});
 import { AUTO_CLOSE_REGEX_SOURCE, LedgerEventSchema, resolveSelfAgents } from '@mmnto/totem';
 
 import {
@@ -28,10 +55,13 @@ import {
 } from '../assets/universal-baseline.js';
 import { cleanTmpDir } from '../test-utils.js';
 import {
+  AGENT_ARMING_PROMPT,
   buildNpxCommand,
   deriveProjectName,
   detectEmbeddingTier,
   detectReflexStatus,
+  distributeClaudeSkills,
+  ensureTotemGitignore,
   findUnownedHookSibling,
   generateConfig,
   initCommand,
@@ -40,17 +70,19 @@ import {
   OLLAMA_FLOOR_DEFAULT_BASE_URL,
   probeOllamaFloor,
   REFLEX_VERSION,
+  resolveInitHooksKeys,
   resolveToolSelection,
   scaffoldAgentsFloor,
-  scaffoldClaudeHooks,
   scaffoldClaudeSessionStart,
   scaffoldClaudeSkill,
   scaffoldClaudeWriteShield,
   scaffoldFile,
   scaffoldMcpConfig,
+  TOTEM_LOCAL_STATE_IGNORES,
+  totemLocalStateIgnores,
   upgradeReflexes,
 } from './init.js';
-import { detectProject } from './init-detect.js';
+import { detectProject, type HookInstallerResult } from './init-detect.js';
 import {
   AGENTS_FLOOR_BLOCK,
   AGENTS_FLOOR_END,
@@ -65,6 +97,7 @@ import {
   GEMINI_BEFORE_TOOL,
   GEMINI_SESSION_START,
   generateConfigForFormat,
+  injectHooksKeys,
   renderAgentsFloorScaffold,
   REVIEW_LOOP_SKILL_CONTENT,
   REVIEW_REPLY_SKILL_CONTENT,
@@ -72,6 +105,7 @@ import {
   SIGNON_SKILL_CONTENT,
   SKILL_MARKER_END,
   SKILL_MARKER_START,
+  SKILL_TWIN_ROOTS,
   TOTEM_FILE_END,
   TOTEM_FILE_MARKER,
 } from './init-templates.js';
@@ -554,174 +588,6 @@ describe('scaffoldFile', () => {
 
     const second = scaffoldFile(filePath, content);
     expect(second).toEqual({ action: 'exists' });
-  });
-});
-
-describe('scaffoldClaudeHooks', () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-claude-'));
-  });
-
-  afterEach(() => {
-    cleanTmpDir(tmpDir);
-  });
-
-  it('creates settings.local.json when none exists', () => {
-    const filePath = path.join(tmpDir, '.claude', 'settings.local.json');
-    const result = scaffoldClaudeHooks(filePath);
-
-    expect(result).toEqual({ action: 'created' });
-    const content = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    expect(content.hooks).toBeDefined();
-    expect(content.hooks.PreToolUse).toHaveLength(1);
-    expect(content.hooks.PreToolUse[0].matcher).toBe('Bash');
-    // Verify object format (not bare strings) — #153
-    expect(content.hooks.PreToolUse[0].hooks[0]).toEqual({
-      type: 'command',
-      command: expect.stringContaining('shield-gate'),
-    });
-  });
-
-  it('creates parent directories as needed', () => {
-    const filePath = path.join(tmpDir, '.claude', 'settings.local.json');
-    scaffoldClaudeHooks(filePath);
-    expect(fs.existsSync(filePath)).toBe(true);
-  });
-
-  it('merges into existing config without hooks', () => {
-    const dir = path.join(tmpDir, '.claude');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'settings.local.json');
-    fs.writeFileSync(filePath, JSON.stringify({ theme: 'dark' }, null, 2) + '\n', 'utf-8');
-
-    const result = scaffoldClaudeHooks(filePath);
-
-    expect(result).toEqual({ action: 'merged' });
-    const content = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    expect(content.theme).toBe('dark');
-    expect(content.hooks.PreToolUse).toBeDefined();
-  });
-
-  it('deep merges when hooks exist but no totem entry', () => {
-    const dir = path.join(tmpDir, '.claude');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'settings.local.json');
-    const existing = { hooks: { PreToolUse: [{ matcher: 'custom', hooks: ['echo hi'] }] } };
-    fs.writeFileSync(filePath, JSON.stringify(existing, null, 2) + '\n', 'utf-8');
-
-    const result = scaffoldClaudeHooks(filePath);
-
-    expect(result).toEqual({ action: 'merged' });
-    const content = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    // Preserves existing entry
-    expect(content.hooks.PreToolUse[0].matcher).toBe('custom');
-    // Appends totem entry
-    expect(content.hooks.PreToolUse[1].matcher).toBe('Bash');
-    expect(JSON.stringify(content.hooks.PreToolUse[1])).toContain('shield-gate');
-  });
-
-  it('skips when totem shield hook exists (bare string format — legacy)', () => {
-    const dir = path.join(tmpDir, '.claude');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'settings.local.json');
-    const existing = {
-      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: ['totem shield'] }] },
-    };
-    fs.writeFileSync(filePath, JSON.stringify(existing, null, 2) + '\n', 'utf-8');
-
-    const result = scaffoldClaudeHooks(filePath);
-
-    expect(result).toEqual({ action: 'skipped' });
-  });
-
-  it('skips when totem shield hook exists (object format)', () => {
-    const dir = path.join(tmpDir, '.claude');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'settings.local.json');
-    const existing = {
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: 'Bash',
-            hooks: [{ type: 'command', command: 'node .totem/hooks/shield-gate.js' }],
-          },
-        ],
-      },
-    };
-    fs.writeFileSync(filePath, JSON.stringify(existing, null, 2) + '\n', 'utf-8');
-
-    const result = scaffoldClaudeHooks(filePath);
-
-    expect(result).toEqual({ action: 'skipped' });
-  });
-
-  it('returns error on malformed JSON', () => {
-    const dir = path.join(tmpDir, '.claude');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'settings.local.json');
-    fs.writeFileSync(filePath, '{ broken!!!', 'utf-8');
-
-    const result = scaffoldClaudeHooks(filePath);
-
-    expect(result.action).toBe('skipped');
-    expect(result.err).toContain('invalid JSON');
-  });
-
-  it('returns error when hooks has unexpected shape', () => {
-    const dir = path.join(tmpDir, '.claude');
-    fs.mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, 'settings.local.json');
-    fs.writeFileSync(filePath, JSON.stringify({ hooks: 'not-an-object' }, null, 2) + '\n', 'utf-8');
-
-    const result = scaffoldClaudeHooks(filePath);
-
-    expect(result.action).toBe('skipped');
-    expect(result.err).toContain('unexpected shape');
-  });
-
-  it('is idempotent — double invoke does not duplicate', () => {
-    const filePath = path.join(tmpDir, '.claude', 'settings.local.json');
-
-    const first = scaffoldClaudeHooks(filePath);
-    expect(first).toEqual({ action: 'created' });
-
-    const second = scaffoldClaudeHooks(filePath);
-    expect(second).toEqual({ action: 'skipped' });
-  });
-});
-
-describe('Claude shield-gate script scaffolding', () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-shield-gate-'));
-  });
-
-  afterEach(() => {
-    cleanTmpDir(tmpDir);
-  });
-
-  it('creates shield-gate.cjs with correct content', () => {
-    const filePath = path.join(tmpDir, '.totem', 'hooks', 'shield-gate.cjs');
-    const MARKER = '// [totem] auto-generated';
-    const CONTENT = `${MARKER} — Claude Code shield gate hook\nconst { execSync } = require('child_process');\n`;
-
-    const result = scaffoldFile(filePath, CONTENT, MARKER);
-
-    expect(result).toEqual({ action: 'created' });
-    const written = fs.readFileSync(filePath, 'utf-8');
-    expect(written).toContain('require');
-    expect(written).toContain(MARKER);
-  });
-
-  it('uses .cjs extension for ESM compatibility', () => {
-    const filePath = path.join(tmpDir, '.totem', 'hooks', 'shield-gate.cjs');
-    const result = scaffoldFile(filePath, '// [totem] auto-generated\ntest\n');
-
-    expect(result).toEqual({ action: 'created' });
-    expect(filePath).toMatch(/\.cjs$/);
   });
 });
 
@@ -1684,6 +1550,80 @@ describe('generateConfigForFormat', () => {
   });
 });
 
+// ─── injectHooksKeys (mmnto-ai/totem#3130) ──────────────
+
+describe('injectHooksKeys', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-inject-hooks-'));
+  });
+
+  afterEach(() => {
+    cleanTmpDir(tmpDir);
+  });
+
+  const targets: IngestTarget[] = [{ glob: '**/*.py', type: 'code', strategy: 'typescript-ast' }];
+  const TS_WITH_EXPORT = `import type { TotemConfig } from '@mmnto/totem';\n\nconst config: TotemConfig = {\n  targets: [],\n};\n\nexport default config;\n`;
+
+  it('lands INSIDE the generated .ts config object, before the export', () => {
+    const out = injectHooksKeys(TS_WITH_EXPORT, 'totem.config.ts', { agentArming: 'strict' });
+    expect(out.written).toBe(true);
+    expect(out.content).toBe(
+      `import type { TotemConfig } from '@mmnto/totem';\n\nconst config: TotemConfig = {\n  targets: [],\n\n  hooks: { agentArming: 'strict' },\n};\n\nexport default config;\n`,
+    );
+  });
+
+  it('composes the tier and the arming into ONE hooks object, per format', () => {
+    const both = { tier: 'strict' as const, agentArming: 'strict' as const };
+    expect(injectHooksKeys(TS_WITH_EXPORT, 'totem.config.ts', both).content).toContain(
+      "\n\n  hooks: { tier: 'strict', agentArming: 'strict' },\n};\n\nexport default config;\n",
+    );
+    expect(injectHooksKeys('targets: []\n', 'totem.yaml', both).content).toBe(
+      'targets: []\nhooks:\n  tier: strict\n  agentArming: strict\n',
+    );
+    expect(injectHooksKeys('targets = []\n', 'totem.toml', both).content).toBe(
+      'targets = []\n\n[hooks]\ntier = "strict"\nagentArming = "strict"\n',
+    );
+  });
+
+  it('the generated .ts template itself takes the keys — the --strict no-op on .ts is closed', async () => {
+    // Measured before this helper: the generated file ends `};\n\nexport default
+    // config;\n`, and the replace it supersedes anchored on a bare closing brace at
+    // END of file, so `--strict` wrote nothing there (mmnto-ai/totem#3083's shape).
+    const { content, filename } = await generateConfigForFormat('ts', targets, 'none', tmpDir);
+    expect(content.endsWith('};\n\nexport default config;\n')).toBe(true);
+    expect(/\n};\s*$/.test(content)).toBe(false); // the old anchor never matched
+    const out = injectHooksKeys(content, filename, { tier: 'strict' });
+    expect(out.written).toBe(true);
+    expect(out.content).toContain(
+      "\n\n  hooks: { tier: 'strict' },\n};\n\nexport default config;\n",
+    );
+  });
+
+  it('a bare closing-brace tail is the fallback anchor', () => {
+    const out = injectHooksKeys('export default {\n  targets: [],\n};\n', 'totem.config.ts', {
+      agentArming: 'strict',
+    });
+    expect(out.written).toBe(true);
+    expect(out.content).toBe(
+      "export default {\n  targets: [],\n\n  hooks: { agentArming: 'strict' },\n};\n",
+    );
+  });
+
+  it('no keys, or a .ts tail no anchor matches: bytes unchanged and written is false (measured, never asserted)', () => {
+    expect(injectHooksKeys(TS_WITH_EXPORT, 'totem.config.ts', {})).toEqual({
+      content: TS_WITH_EXPORT,
+      written: false,
+    });
+    const odd = 'export default config; // trailing comment\n';
+    expect(injectHooksKeys(odd, 'totem.config.ts', { agentArming: 'strict' })).toEqual({
+      content: odd,
+      written: false,
+    });
+  });
+});
+
 // ─── init --global ──────────────────────────────────
 
 describe('initCommand --global', () => {
@@ -1761,6 +1701,90 @@ describe('initCommand --global', () => {
   });
 });
 
+// ─── resolveInitHooksKeys (mmnto-ai/totem#3130) ──────────
+//
+// The arming question's decision, driven with a fake readline: the one place init
+// decides which `hooks` keys it declares, so the prompt's y/n paths are pinned
+// without driving the whole interactive init.
+
+describe('resolveInitHooksKeys', () => {
+  function fakeRl(answers: string[]): {
+    rl: { question: (prompt: string) => Promise<string> };
+    prompts: string[];
+  } {
+    const prompts: string[] = [];
+    return {
+      prompts,
+      rl: {
+        question: async (prompt: string) => {
+          prompts.push(prompt);
+          const next = answers.shift();
+          if (next === undefined) throw new Error('a prompt was raised with no answer queued');
+          return next;
+        },
+      },
+    };
+  }
+
+  it('y and yes (trimmed, any case) declare the key; n, no, an empty answer and anything else declare none', async () => {
+    for (const answer of ['y', 'Y', ' yes ', 'YES']) {
+      const { rl, prompts } = fakeRl([answer]);
+      const said: string[] = [];
+      expect(
+        await resolveInitHooksKeys({ interactive: true }, rl, (line) => said.push(line)),
+      ).toEqual({ agentArming: 'strict' });
+      expect(prompts).toEqual([AGENT_ARMING_PROMPT]);
+      expect(said).toEqual([]);
+    }
+    for (const answer of ['n', 'N', 'no', '', '   ', 'yep', 'true']) {
+      const { rl, prompts } = fakeRl([answer]);
+      expect(await resolveInitHooksKeys({ interactive: true }, rl, () => {})).toEqual({});
+      expect(prompts).toEqual([AGENT_ARMING_PROMPT]);
+    }
+  });
+
+  it('--strict declares the tier, never prompts, and reports a passed --agent-arming as moot', async () => {
+    const { rl, prompts } = fakeRl([]);
+    const said: string[] = [];
+    expect(
+      await resolveInitHooksKeys({ strict: true, interactive: true }, rl, (line) =>
+        said.push(line),
+      ),
+    ).toEqual({ tier: 'strict' });
+    expect(prompts).toEqual([]);
+    expect(said).toEqual([]);
+    expect(
+      await resolveInitHooksKeys(
+        { strict: true, agentArming: true, interactive: true },
+        rl,
+        (line) => said.push(line),
+      ),
+    ).toEqual({ tier: 'strict' });
+    expect(said.join('\n')).toContain('--agent-arming is moot under --strict');
+    expect(prompts).toEqual([]);
+  });
+
+  it('--agent-arming declares the key without the prompt; --bare never asks; non-interactive leaves it unset and says so', async () => {
+    const { rl, prompts } = fakeRl([]);
+    const said: string[] = [];
+    expect(
+      await resolveInitHooksKeys({ agentArming: true, interactive: true }, rl, (line) =>
+        said.push(line),
+      ),
+    ).toEqual({ agentArming: 'strict' });
+    expect(
+      await resolveInitHooksKeys({ bare: true, interactive: true }, rl, (line) => said.push(line)),
+    ).toEqual({});
+    expect(prompts).toEqual([]);
+    expect(said).toEqual([]);
+    expect(
+      await resolveInitHooksKeys({ interactive: false }, rl, (line) => said.push(line)),
+    ).toEqual({});
+    expect(said.join('\n')).toContain('hooks.agentArming left unset');
+    expect(prompts).toEqual([]);
+  });
+});
+
 describe('initCommand non-interactive mode (mmnto-ai/totem#2601)', () => {
   let tmpDir: string;
   let originalCwd: string;
@@ -1824,6 +1848,163 @@ describe('initCommand non-interactive mode (mmnto-ai/totem#2601)', () => {
     expect(output).toContain('(Lite tier)');
     const mcp = JSON.parse(fs.readFileSync(path.join(tmpDir, '.mcp.json'), 'utf-8'));
     expect(mcp.mcpServers.totem).toBeDefined();
+  }, 60000);
+
+  // mmnto-ai/totem#3130: the arming question's three non-interactive shapes, and
+  // the one ordering that matters — the config is written BEFORE the hooks render
+  // from it, so the key the flag declares reaches this run's own pre-push.
+  it('--agent-arming declares hooks.agentArming: strict, and the hooks this run installs carry it', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    spawnSync('git', ['init', '-q'], { cwd: tmpDir });
+
+    await initCommand({ agentArming: true });
+
+    const config = fs.readFileSync(path.join(tmpDir, 'totem.yaml'), 'utf-8');
+    expect(config).toContain('hooks:\n  agentArming: strict\n');
+    expect(config).not.toContain('tier:');
+    const prePush = fs.readFileSync(path.join(tmpDir, '.git', 'hooks', 'pre-push'), 'utf-8');
+    expect(prePush).toContain('\nTOTEM_HOOK_AGENT_ARMING="strict"\n');
+    expect(prePush).toContain('\nTOTEM_HOOK_TIER="standard"\n');
+  }, 60000);
+
+  it('non-interactive without the flag leaves hooks.agentArming unset, says so, and renders off', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    const stderr: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    });
+    spawnSync('git', ['init', '-q'], { cwd: tmpDir });
+
+    await initCommand({});
+
+    expect(fs.readFileSync(path.join(tmpDir, 'totem.yaml'), 'utf-8')).not.toContain('agentArming');
+    expect(stderr.join('\n')).toContain('hooks.agentArming left unset');
+    const prePush = fs.readFileSync(path.join(tmpDir, '.git', 'hooks', 'pre-push'), 'utf-8');
+    expect(prePush).toContain('\nTOTEM_HOOK_AGENT_ARMING="off"\n');
+  }, 60000);
+
+  it('--strict with --agent-arming writes the tier only and says the arming is moot', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    const stderr: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    });
+
+    await initCommand({ strict: true, agentArming: true });
+
+    const config = fs.readFileSync(path.join(tmpDir, 'totem.yaml'), 'utf-8');
+    expect(config).toContain('hooks:\n  tier: strict\n');
+    expect(config).not.toContain('agentArming');
+    expect(stderr.join('\n')).toContain('--agent-arming is moot under --strict');
+  }, 60000);
+
+  // The two `hooks` flags write only into a config this run GENERATES; on an
+  // existing config they say so instead of a silent no-op (the leg's finding on
+  // mmnto-ai/totem#3130), and the config's bytes are untouched.
+  it('--agent-arming and --strict on an EXISTING config say they wrote nothing, and write nothing', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    const stderr: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    });
+    const configPath = path.join(tmpDir, 'totem.yaml');
+    const existing = [
+      'targets:',
+      "  - glob: '**/*.md'",
+      '    type: spec',
+      '    strategy: markdown-heading',
+      '',
+    ].join('\n');
+    fs.writeFileSync(configPath, existing, 'utf-8');
+
+    await initCommand({ agentArming: true, strict: true });
+
+    expect(fs.readFileSync(configPath, 'utf-8')).toBe(existing);
+    const output = stderr.join('\n');
+    expect(output).toContain('--strict (hooks.tier) and --agent-arming (hooks.agentArming)');
+    expect(output).toContain('write only into a config this command generates');
+    expect(output).toContain('totem.yaml is left as it is');
+    expect(output).toContain('totem hook install --force');
+
+    // And silent when neither flag is passed: the line is for the flags only.
+    stderr.length = 0;
+    await initCommand({});
+    expect(stderr.join('\n')).not.toContain('write only into a config this command generates');
+  }, 60000);
+
+  it('writes the local-state ignores in bare mode too (mmnto-ai/totem#3004)', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await initCommand({ bare: true });
+
+    expect(fs.existsSync(path.join(tmpDir, '.totem', 'compiled-rules.json'))).toBe(true);
+    const lines = fs.readFileSync(path.join(tmpDir, '.gitignore'), 'utf-8').split('\n');
+    for (const entry of TOTEM_LOCAL_STATE_IGNORES) {
+      expect(lines, entry).toContain(entry);
+    }
+  }, 60000);
+
+  it('names the configured totemDir in the ignores on a re-run (mmnto-ai/totem#3004)', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    fs.writeFileSync(
+      path.join(tmpDir, 'totem.yaml'),
+      [
+        'totemDir: ./state/totem/',
+        'targets:',
+        "  - glob: '**/*.md'",
+        '    type: spec',
+        '    strategy: markdown-heading',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+
+    await initCommand({});
+
+    const lines = fs.readFileSync(path.join(tmpDir, '.gitignore'), 'utf-8').split('\n');
+    expect(lines).toContain('state/totem/ledger/');
+    expect(lines).toContain('state/totem/secrets.json');
+    expect(lines).toContain('.totem/ledger/');
+    expect(lines).toContain('.totem/secrets.json');
+  }, 60000);
+
+  it('writes the ignores before the cursor scan, so a scan that throws leaves the state ignored (mmnto-ai/totem#3004)', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A FILE where the scan expects the `.cursor/rules` directory: readdirSync throws ENOTDIR
+    // on every platform, after the ignores are written and before init completes. The scan is
+    // the LAST unhandled site before the write's old position, so this pins the order against
+    // the scan only; the installers between are covered by reading, not by this test.
+    fs.mkdirSync(path.join(tmpDir, '.cursor'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.cursor', 'rules'), 'not a directory\n', 'utf-8');
+
+    await expect(initCommand({})).rejects.toThrow(/ENOTDIR|not a directory/i);
+
+    const lines = fs.readFileSync(path.join(tmpDir, '.gitignore'), 'utf-8').split('\n');
+    for (const entry of TOTEM_LOCAL_STATE_IGNORES) {
+      expect(lines, entry).toContain(entry);
+    }
+  }, 60000);
+
+  it('writes the default ignores and says so when the config cannot load (mmnto-ai/totem#3004)', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    const stderr: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    });
+    // Unparseable YAML: loadConfig throws, init discloses it and still writes the lines.
+    fs.writeFileSync(path.join(tmpDir, 'totem.yaml'), 'targets: [\n', 'utf-8');
+
+    await initCommand({ bare: true });
+
+    const lines = fs.readFileSync(path.join(tmpDir, '.gitignore'), 'utf-8').split('\n');
+    expect(lines).toContain('.totem/ledger/');
+    const output = stderr.join('\n');
+    expect(output).toContain('Could not read totemDir from totem.yaml');
+    expect(output).toContain('the default .totem/ lines were written');
   }, 60000);
 
   it('discloses the package-level MCP dedup instead of appending a duplicate', async () => {
@@ -2109,6 +2290,66 @@ describe('scaffoldClaudeWriteShield', () => {
 
     expect(result.action).toBe('skipped');
     expect(result.err).toContain('invalid JSON');
+  });
+
+  it('returns error when hooks has unexpected shape', () => {
+    const dir = path.join(tmpDir, '.claude');
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, 'settings.json');
+    fs.writeFileSync(filePath, JSON.stringify({ hooks: 'not-an-object' }, null, 2) + '\n', 'utf-8');
+
+    const result = scaffoldClaudeWriteShield(filePath);
+
+    expect(result.action).toBe('skipped');
+    expect(result.err).toContain('unexpected shape');
+  });
+
+  it('merges into existing config without hooks', () => {
+    const dir = path.join(tmpDir, '.claude');
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, 'settings.json');
+    fs.writeFileSync(filePath, JSON.stringify({ theme: 'dark' }, null, 2) + '\n', 'utf-8');
+
+    const result = scaffoldClaudeWriteShield(filePath);
+
+    expect(result).toEqual({ action: 'merged' });
+    const content = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    expect(content.theme).toBe('dark');
+    expect(content.hooks.PreToolUse).toBeDefined();
+  });
+
+  it('deep merges when hooks exist but no totem entry (bare-string hook)', () => {
+    const dir = path.join(tmpDir, '.claude');
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, 'settings.json');
+    const existing = { hooks: { PreToolUse: [{ matcher: 'custom', hooks: ['echo hi'] }] } };
+    fs.writeFileSync(filePath, JSON.stringify(existing, null, 2) + '\n', 'utf-8');
+
+    const result = scaffoldClaudeWriteShield(filePath);
+
+    expect(result).toEqual({ action: 'merged' });
+    const content = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    // Preserves existing entry
+    expect(content.hooks.PreToolUse[0].matcher).toBe('custom');
+    // Appends totem entry
+    expect(content.hooks.PreToolUse[1].matcher).toBe('Write|Edit');
+    expect(JSON.stringify(content.hooks.PreToolUse[1])).toContain('PreWriteShield');
+  });
+
+  it('skips when PreWriteShield hook exists (bare string format)', () => {
+    const dir = path.join(tmpDir, '.claude');
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, 'settings.json');
+    const existing = {
+      hooks: {
+        PreToolUse: [{ matcher: 'Write|Edit', hooks: ['node .claude/hooks/PreWriteShield.cjs'] }],
+      },
+    };
+    fs.writeFileSync(filePath, JSON.stringify(existing, null, 2) + '\n', 'utf-8');
+
+    const result = scaffoldClaudeWriteShield(filePath);
+
+    expect(result).toEqual({ action: 'skipped' });
   });
 });
 
@@ -2555,6 +2796,17 @@ describe('CLAUDE_PREWRITESHIELD template', () => {
   it('cites the auto-close issue mmnto-ai/totem#1762', () => {
     expect(CLAUDE_PREWRITESHIELD).toContain('mmnto-ai/totem#1762');
   });
+
+  it('names the totem-close marker as the intended-close channel and strips it before the scan (mmnto-ai/totem#3103)', () => {
+    expect(CLAUDE_PREWRITESHIELD).toContain('<!-- totem-close: owner/repo#N -->');
+    // Both strip regexes, verbatim: the HTML-comment form and the trailer form.
+    expect(CLAUDE_PREWRITESHIELD).toContain(
+      '/<!--\\s*totem-close:\\s*(?:(?:[A-Za-z0-9._-]+\\/[A-Za-z0-9._-]+)?#\\d+[\\s,]*)*-->/gi',
+    );
+    expect(CLAUDE_PREWRITESHIELD).toContain(
+      '/^[ \\t]*totem-close:[ \\t]*(?:(?:[A-Za-z0-9._-]+\\/[A-Za-z0-9._-]+)?#\\d+[ \\t,]*)*$/gim',
+    );
+  });
 });
 
 describe('PreWriteShield runtime behavior', () => {
@@ -2689,6 +2941,189 @@ describe('PreWriteShield runtime behavior', () => {
   });
 
   // ─── Auto-close keyword guard (mmnto-ai/totem#1762) ───────────────────────
+
+  it('tells the author the intended-close channel in the refusal (mmnto-ai/totem#3103)', () => {
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: { file_path: 'docs/x.md', content: 'Closes mmnto-ai/totem#131' },
+    });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain('<!-- totem-close: owner/repo#N -->');
+    expect(result.stderr).toContain('mmnto-ai/totem#3103');
+  });
+
+  it('reads past a totem-close marker: a marker-only write passes the auto-close rule (mmnto-ai/totem#3103)', () => {
+    // The marker's own text ("close: owner/repo#N") matches the keyword regex, so
+    // without the strip the cure the message names is refused by the rule that
+    // named it (measured on the 2.16.4 hook: exit 2 on this exact write).
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: { file_path: 'docs/x.md', content: '<!-- totem-close: mmnto-ai/totem#131 -->' },
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('reads past the Totem-Close trailer form too (mmnto-ai/totem#3103)', () => {
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: { file_path: 'docs/x.md', content: 'Totem-Close: mmnto-ai/totem#131' },
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('a totem-close marker does not launder a keyword line beside it (mmnto-ai/totem#3103)', () => {
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'docs/x.md',
+        content: 'Closes mmnto-ai/totem#131\n<!-- totem-close: mmnto-ai/totem#777 -->',
+      },
+    });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toMatch(/auto-close/i);
+    // The reported refs are the keyword line's, never the marker's own.
+    expect(result.stderr).toContain('mmnto-ai/totem#131');
+    expect(result.stderr).not.toContain('#777');
+  });
+
+  it('the strip is refs-only: a keyword sharing a trailer line is still refused (mmnto-ai/totem#3103)', () => {
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'docs/x.md',
+        content: 'Totem-Close: mmnto-ai/totem#131 and also closes mmnto-ai/totem#999',
+      },
+    });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain('mmnto-ai/totem#999');
+  });
+
+  it('the strip is refs-only: a prose line that starts with totem-close: is not stripped (mmnto-ai/totem#3103)', () => {
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'docs/x.md',
+        content: 'totem-close: is the marker; this fixes mmnto-ai/totem#999',
+      },
+    });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain('mmnto-ai/totem#999');
+  });
+
+  it('the strip is refs-only: an unterminated marker span does not hide a keyword line (mmnto-ai/totem#3103)', () => {
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'docs/x.md',
+        content: '<!-- totem-close: mmnto-ai/totem#131\nCloses mmnto-ai/totem#999\n-->',
+      },
+    });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain('mmnto-ai/totem#999');
+  });
+
+  it('a marker with several refs, and one with CRLF around it, still pass (mmnto-ai/totem#3103)', () => {
+    const several = runHook({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'docs/x.md',
+        content: '<!-- totem-close: mmnto-ai/totem#131, mmnto-ai/totem#132 -->',
+      },
+    });
+    expect(several.exitCode).toBe(0);
+    const crlf = runHook({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'docs/x.md',
+        content: 'Intro line.\r\n<!-- totem-close: mmnto-ai/totem#131 -->\r\nOutro line.\r\n',
+      },
+    });
+    expect(crlf.exitCode).toBe(0);
+  });
+
+  it("the issue's own shape passes: a directive, the keyword line, the marker (mmnto-ai/totem#3103)", () => {
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'docs/x.md',
+        content:
+          '<!-- totem-context: intended close -->\nCloses mmnto-ai/totem#131\n<!-- totem-close: mmnto-ai/totem#131 -->',
+      },
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('the Edit shape reads past the marker too (mmnto-ai/totem#3103)', () => {
+    const result = runHook({
+      tool_name: 'Edit',
+      tool_input: {
+        file_path: 'docs/x.md',
+        old_string: 'before',
+        new_string: '<!-- totem-close: mmnto-ai/totem#131 -->',
+      },
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('a bare ref inside a marker is still refused by the bare-ref rule on a scoped path (mmnto-ai/totem#3103)', () => {
+    const bare = '#' + '131';
+    const result = runHook({
+      tool_name: 'Write',
+      tool_input: { file_path: 'docs/x.md', content: '<!-- totem-close: ' + bare + ' -->' },
+    });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toMatch(/Bare PR\/issue reference/);
+  });
+
+  it('every refs-only spelling of the marker passes (mmnto-ai/totem#3103, read 2)', () => {
+    const spellings = [
+      '<!-- totem-close: mmnto-ai/totem#131 mmnto-ai/totem#132 -->',
+      '<!-- totem-close:\nmmnto-ai/totem#131\nmmnto-ai/totem#132\n-->',
+      '<!--totem-close:mmnto-ai/totem#131-->',
+      '<!-- TOTEM-CLOSE: mmnto-ai/totem#131 -->',
+      '<!-- totem-close: mmnto-ai/totem#131, -->',
+      'Totem-Close: mmnto-ai/totem#131, mmnto-ai/totem#132,',
+      '<!-- totem-close: mmnto-ai/totem#131 --> -->',
+    ];
+    for (const content of spellings) {
+      const result = runHook({
+        tool_name: 'Write',
+        tool_input: { file_path: 'docs/x.md', content },
+      });
+      expect(result.exitCode, content).toBe(0);
+    }
+  });
+
+  it('a marker carrying anything but refs is refused, the URL form included (mmnto-ai/totem#3103, read 2)', () => {
+    // The receipt declares nothing from a URL or from prose inside a marker, so the
+    // write-time rule reads such a marker as ordinary text and its own "close:" trips it.
+    const shapes = [
+      '<!-- totem-close: mmnto-ai/totem#131 please -->',
+      '<!-- totem-close: https://github.com/mmnto-ai/totem/issues/131 -->',
+    ];
+    for (const content of shapes) {
+      const result = runHook({
+        tool_name: 'Write',
+        tool_input: { file_path: 'docs/x.md', content },
+      });
+      expect(result.exitCode, content).toBe(2);
+      expect(result.stderr, content).toMatch(/auto-close/i);
+    }
+  });
+
+  it('a strip that fails to match is read in linear time (mmnto-ai/totem#3103, read 2)', () => {
+    // Fourteen short refs four spaces apart, then a word and no closing marker: the
+    // fold's first regexes took over a hundred seconds here (a nested whitespace
+    // quantifier split the gaps between refs every way); each repetition now starts
+    // with a ref, so the same input is read flat. Refused, since neither line is refs-only.
+    const refs = Array.from({ length: 14 }, (_, i) => 'mmnto-ai/totem#' + (i + 1)).join('    ');
+    const content = '<!-- totem-close: ' + refs + '    x\nTotem-Close: ' + refs + '    x';
+    const started = Date.now();
+    const result = runHook({ tool_name: 'Write', tool_input: { file_path: 'docs/x.md', content } });
+    const elapsedMs = Date.now() - started;
+    expect(result.exitCode).toBe(2);
+    expect(elapsedMs).toBeLessThan(5000);
+  });
 
   it('exits 2 on a close keyword adjacent to an issue ref in a **/*.md write', () => {
     const result = runHook({
@@ -3264,6 +3699,17 @@ describe('GEMINI_BEFORE_TOOL write_file/replace extension', () => {
     expect(GEMINI_BEFORE_TOOL).toContain('checkAutoCloseKeywords(toolName, toolInput)');
     expect(GEMINI_BEFORE_TOOL).toContain('mmnto-ai/totem#1762');
   });
+
+  it('names the totem-close marker in the BeforeTool message and strips it before the scan (mmnto-ai/totem#3103, parity with PreWriteShield)', () => {
+    expect(GEMINI_BEFORE_TOOL).toContain('<!-- totem-close: owner/repo#N -->');
+    // Both strip regexes, verbatim, the same text as the PreWriteShield copy.
+    expect(GEMINI_BEFORE_TOOL).toContain(
+      '/<!--\\s*totem-close:\\s*(?:(?:[A-Za-z0-9._-]+\\/[A-Za-z0-9._-]+)?#\\d+[\\s,]*)*-->/gi',
+    );
+    expect(GEMINI_BEFORE_TOOL).toContain(
+      '/^[ \\t]*totem-close:[ \\t]*(?:(?:[A-Za-z0-9._-]+\\/[A-Za-z0-9._-]+)?#\\d+[ \\t,]*)*$/gim',
+    );
+  });
 });
 
 describe('GEMINI_BEFORE_TOOL auto-close runtime behavior (mmnto-ai/totem#1762)', () => {
@@ -3285,7 +3731,6 @@ describe('GEMINI_BEFORE_TOOL auto-close runtime behavior (mmnto-ai/totem#1762)',
     tool: string,
     input: Record<string, unknown>,
   ): { threw: boolean; message: string } {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const beforeTool = require(hookPath) as (t: string, i: unknown) => void;
     try {
       beforeTool(tool, input);
@@ -3294,6 +3739,55 @@ describe('GEMINI_BEFORE_TOOL auto-close runtime behavior (mmnto-ai/totem#1762)',
       return { threw: true, message: err instanceof Error ? err.message : String(err) };
     }
   }
+
+  it('names the intended-close channel in the refusal and reads past a totem-close marker (mmnto-ai/totem#3103)', () => {
+    const refused = runBeforeTool('write_file', {
+      file_path: 'docs/x.md',
+      content: 'Closes mmnto-ai/totem#131',
+    });
+    expect(refused.threw).toBe(true);
+    expect(refused.message).toContain('<!-- totem-close: owner/repo#N -->');
+    const markerOnly = runBeforeTool('write_file', {
+      file_path: 'docs/x.md',
+      content: '<!-- totem-close: mmnto-ai/totem#131 -->',
+    });
+    expect(markerOnly.threw).toBe(false);
+  });
+
+  it('reads past the trailer form but not a keyword sharing its line (mmnto-ai/totem#3103, parity with PreWriteShield)', () => {
+    const trailer = runBeforeTool('write_file', {
+      file_path: 'docs/x.md',
+      content: 'Totem-Close: mmnto-ai/totem#131',
+    });
+    expect(trailer.threw).toBe(false);
+    const shared = runBeforeTool('write_file', {
+      file_path: 'docs/x.md',
+      content: 'Totem-Close: mmnto-ai/totem#131 and also closes mmnto-ai/totem#999',
+    });
+    expect(shared.threw).toBe(true);
+    expect(shared.message).toContain('mmnto-ai/totem#999');
+  });
+
+  it('the replace shape refuses a prose line and an unterminated span; spaced refs pass (mmnto-ai/totem#3103, read 2)', () => {
+    const prose = runBeforeTool('replace', {
+      file_path: 'docs/x.md',
+      old_string: 'a',
+      new_string: 'totem-close: is the marker; this fixes mmnto-ai/totem#999',
+    });
+    expect(prose.threw).toBe(true);
+    const span = runBeforeTool('replace', {
+      file_path: 'docs/x.md',
+      old_string: 'a',
+      new_string: '<!-- totem-close: mmnto-ai/totem#131\nCloses mmnto-ai/totem#999\n-->',
+    });
+    expect(span.threw).toBe(true);
+    expect(span.message).toContain('mmnto-ai/totem#999');
+    const spaced = runBeforeTool('write_file', {
+      file_path: 'docs/x.md',
+      content: '<!-- totem-close: mmnto-ai/totem#131 mmnto-ai/totem#132 -->',
+    });
+    expect(spaced.threw).toBe(false);
+  });
 
   it('throws (blocks) on a close keyword adjacent to an issue ref in a **/*.md write, even negated', () => {
     const r = runBeforeTool('write_file', {
@@ -3544,6 +4038,254 @@ describe('GEMINI_SESSION_START ships as CJS for "type": "module" consumers (mmnt
     expect(res.status).not.toBe(0);
     expect(res.stderr).toMatch(/require is not defined/);
     expect(res.stdout).not.toContain('[Totem] Briefing unavailable');
+  });
+});
+
+describe('distributeClaudeSkills writes the .agents twin beside the .claude copy (mmnto-ai/totem#2899)', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-twin-test-'));
+  });
+
+  afterEach(() => {
+    cleanTmpDir(tmpDir);
+  });
+
+  const managedBlock = (text: string): string => {
+    const start = text.indexOf(SKILL_MARKER_START);
+    const end = text.indexOf(SKILL_MARKER_END);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return text.slice(start, end + SKILL_MARKER_END.length);
+  };
+  const readSkill = (root: string, name: string): string =>
+    fs.readFileSync(path.join(tmpDir, root, 'skills', name, 'SKILL.md'), 'utf-8');
+
+  it('totem init itself writes the twins on a repository with an .agents/ directory and no Claude surface, and the summary names them (the command-level sensor mmnto-ai/totem#2899 names)', async () => {
+    // The helper-level rows below lock distributeClaudeSkills' contract; none
+    // of them locks WHERE init calls it, and the fold under review is exactly
+    // that placement (the writer moved out of the Claude installer into an
+    // always-run step). Reverting the fold left every helper row green (the
+    // re-armed leg's finding F1), so this row runs the command against the
+    // population the fold exists for — an `.agents/` directory, no CLAUDE.md,
+    // no .claude/, no other AI-tool surface — and reads the disk after.
+    const originalCwd = process.cwd();
+    const savedIsTTY = process.stdin.isTTY;
+    const savedGlobal = process.env['GIT_CONFIG_GLOBAL'];
+    const savedSystem = process.env['GIT_CONFIG_SYSTEM'];
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+      process.chdir(originalCwd);
+      Object.defineProperty(process.stdin, 'isTTY', { value: savedIsTTY, configurable: true });
+      if (savedGlobal === undefined) delete process.env['GIT_CONFIG_GLOBAL'];
+      else process.env['GIT_CONFIG_GLOBAL'] = savedGlobal;
+      if (savedSystem === undefined) delete process.env['GIT_CONFIG_SYSTEM'];
+      else process.env['GIT_CONFIG_SYSTEM'] = savedSystem;
+    });
+    // Hermetic git, as in the non-interactive describe: the installers' own git
+    // calls read ambient config, so the isolation is env-level for the run.
+    const emptyGitConfig = path.join(tmpDir, 'empty-gitconfig');
+    fs.writeFileSync(emptyGitConfig, '', 'utf-8');
+    process.env['GIT_CONFIG_GLOBAL'] = emptyGitConfig;
+    process.env['GIT_CONFIG_SYSTEM'] = emptyGitConfig;
+    const gitInit = spawnSync('git', ['init'], { cwd: tmpDir, encoding: 'utf-8' });
+    expect(gitInit.status).toBe(0);
+    fs.mkdirSync(path.join(tmpDir, '.agents'));
+    process.chdir(tmpDir);
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    const stderr: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    });
+
+    try {
+      await initCommand({ yes: true });
+    } finally {
+      // Back out of the temp dir here, not only in onTestFinished: that hook
+      // runs after afterEach, whose cleanTmpDir cannot remove the cwd on win32.
+      process.chdir(originalCwd);
+    }
+
+    for (const skill of DISTRIBUTED_CLAUDE_SKILLS) {
+      const twin = path.join(tmpDir, '.agents', 'skills', skill.name, 'SKILL.md');
+      expect(fs.existsSync(twin), twin).toBe(true);
+      expect(managedBlock(readSkill('.agents', skill.name))).toBe(managedBlock(skill.content));
+    }
+    // No Claude surface was detected, so no .claude copy: the twins came from
+    // the always-run step, not from the Claude installer.
+    expect(fs.existsSync(path.join(tmpDir, '.claude', 'skills'))).toBe(false);
+    const output = stderr.join('\n');
+    expect(output).toContain('Scaffolded vendor-neutral skill twin (.agents/skills)');
+    expect(output).not.toContain('Skill twin scaffolding failed');
+  }, 60000);
+
+  it('the review-reply skill carries the bus-audit completion recipe (mmnto-ai/totem#2925)', () => {
+    // The one-call shape a reviewer ends an audit with, inside the managed span.
+    const managed = REVIEW_REPLY_SKILL_CONTENT.slice(
+      REVIEW_REPLY_SKILL_CONTENT.indexOf(SKILL_MARKER_START),
+      REVIEW_REPLY_SKILL_CONTENT.indexOf(SKILL_MARKER_END),
+    );
+    expect(managed).toContain('## Ending a blind-round audit on the bus');
+    expect(managed).toContain('totem mail reply <source dispatch path> --body-file <deposit>');
+    expect(managed).toContain('writes the `processed/` mark for the source in the same call');
+    expect(managed).toContain('`--no-mark` stages the reply and leaves the source unread');
+    expect(managed).toContain('for a later `totem mail mark <source>`');
+    expect(managed).toContain('Never a hand-written mark');
+    expect(managed).toContain('never a separate send followed by a hand-written mark');
+    expect(managed).toContain('Run both calls from that resident checkout, never from a worktree');
+    expect(managed).toContain("the `read:` line under the item in `totem mail`'s listing");
+    expect(managed).toContain("the item's `filePath` under `--json`");
+  });
+
+  it('a failed twin write leaves the existing bytes intact and no temp file, and reports the error — the atomic writer is the seam (mmnto-ai/totem#2902 bot round)', async () => {
+    // Every skill copy on either root goes through writeFileAtomicSync, so an
+    // interrupted write is the old bytes or the new, never a truncated skill.
+    // Before this fold the scaffold wrote in place with fs.writeFileSync and
+    // the armed seam below had nothing to intercept.
+    const staleTwin = path.join(tmpDir, '.agents', 'skills', 'review-reply', 'SKILL.md');
+    fs.mkdirSync(path.dirname(staleTwin), { recursive: true });
+    const stale = REVIEW_REPLY_SKILL_CONTENT.replace('Before Phase 1', 'STALE PHASE');
+    fs.writeFileSync(staleTwin, stale);
+    atomicControl.failAll = new Error('EACCES: simulated');
+    let results: HookInstallerResult[];
+    try {
+      results = await distributeClaudeSkills(tmpDir, ['.agents']);
+    } finally {
+      atomicControl.failAll = undefined;
+    }
+    expect(results).toHaveLength(DISTRIBUTED_CLAUDE_SKILLS.length);
+    for (const row of results) {
+      expect(row.action, row.file).toBe('skipped');
+      expect(row.err, row.file).toContain('EACCES: simulated');
+    }
+    // The stale twin is byte-unchanged (not truncated), no temp file sits
+    // beside it, and the three absent twins were not created.
+    expect(fs.readFileSync(staleTwin, 'utf-8')).toBe(stale);
+    expect(fs.readdirSync(path.dirname(staleTwin))).toEqual(['SKILL.md']);
+    for (const skill of DISTRIBUTED_CLAUDE_SKILLS) {
+      if (skill.name === 'review-reply') continue;
+      expect(fs.existsSync(path.join(tmpDir, '.agents', 'skills', skill.name, 'SKILL.md'))).toBe(
+        false,
+      );
+    }
+    // With the seam disarmed the same run goes through: the stale twin is
+    // refreshed and the other three created.
+    const after = await distributeClaudeSkills(tmpDir, ['.agents']);
+    expect(after.map((r) => r.action).sort()).toEqual(['created', 'created', 'created', 'merged']);
+  });
+
+  it('re-stamps a stale .agents twin to the same managed block as the .claude copy and reports both rows (the zero-tail case is byte-equal)', async () => {
+    expect(SKILL_TWIN_ROOTS).toEqual(['.claude', '.agents']);
+    // A consumer that carries the twin convention, with one twin left on an
+    // older text (the liquid-city shape): markers intact, inside text stale.
+    const staleTwin = path.join(tmpDir, '.agents', 'skills', 'review-reply', 'SKILL.md');
+    fs.mkdirSync(path.dirname(staleTwin), { recursive: true });
+    const stale = REVIEW_REPLY_SKILL_CONTENT.replace('Before Phase 1', 'STALE PHASE');
+    expect(stale).not.toBe(REVIEW_REPLY_SKILL_CONTENT);
+    fs.writeFileSync(staleTwin, stale);
+
+    const results = await distributeClaudeSkills(tmpDir, ['.claude', '.agents']);
+
+    for (const skill of DISTRIBUTED_CLAUDE_SKILLS) {
+      const claude = readSkill('.claude', skill.name);
+      const agents = readSkill('.agents', skill.name);
+      expect(agents, `${skill.name}: with no extension tail the twin is byte-equal`).toBe(claude);
+      expect(results.map((r) => r.file)).toContain(`.claude/skills/${skill.name}/SKILL.md`);
+      expect(results.map((r) => r.file)).toContain(`.agents/skills/${skill.name}/SKILL.md`);
+    }
+    // The stale twin was a marker-bearing refresh, reported as 'merged' with
+    // the twin's own summary label; the fresh .claude copy was 'created'.
+    const twinRow = results.find((r) => r.file === '.agents/skills/review-reply/SKILL.md');
+    expect(twinRow?.action).toBe('merged');
+    expect(twinRow?.summaryActionOverride).toMatch(/Refreshed vendor-neutral skill twin/);
+    expect(results.find((r) => r.file === '.claude/skills/review-reply/SKILL.md')?.action).toBe(
+      'created',
+    );
+    expect(fs.readFileSync(staleTwin, 'utf-8')).not.toContain('STALE PHASE');
+  });
+
+  it('keeps each surface its own extension tail below the end marker while the managed blocks stay equal (mmnto-ai/totem#2788)', async () => {
+    fs.mkdirSync(path.join(tmpDir, '.agents'), { recursive: true });
+    await distributeClaudeSkills(tmpDir, ['.claude', '.agents']);
+    const claudeTail = '\n\n## My Claude-only notes\n\nkept on the .claude copy\n';
+    const agentsTail = '\n\n## My vendor notes\n\nkept on the .agents twin\n';
+    fs.appendFileSync(path.join(tmpDir, '.claude', 'skills', 'signon', 'SKILL.md'), claudeTail);
+    fs.appendFileSync(
+      path.join(tmpDir, '.agents', 'skills', 'review-loop', 'SKILL.md'),
+      agentsTail,
+    );
+
+    const second = await distributeClaudeSkills(tmpDir, ['.claude', '.agents']);
+
+    for (const row of second) expect(row.action, row.file).toBe('exists');
+    const signonClaude = readSkill('.claude', 'signon');
+    const signonAgents = readSkill('.agents', 'signon');
+    expect(signonClaude.endsWith(claudeTail)).toBe(true);
+    expect(signonAgents.endsWith(claudeTail)).toBe(false);
+    expect(signonClaude).not.toBe(signonAgents);
+    expect(managedBlock(signonClaude)).toBe(managedBlock(signonAgents));
+    const loopClaude = readSkill('.claude', 'review-loop');
+    const loopAgents = readSkill('.agents', 'review-loop');
+    expect(loopAgents.endsWith(agentsTail)).toBe(true);
+    expect(loopClaude.endsWith(agentsTail)).toBe(false);
+    expect(managedBlock(loopClaude)).toBe(managedBlock(loopAgents));
+  });
+
+  it('preserves a marker-less twin unless the refresh is forced, with the same warning row as the .claude copy', async () => {
+    const twin = path.join(tmpDir, '.agents', 'skills', 'signon', 'SKILL.md');
+    fs.mkdirSync(path.dirname(twin), { recursive: true });
+    fs.writeFileSync(twin, '# my own signon\n');
+
+    const preserved = await distributeClaudeSkills(tmpDir, ['.agents']);
+    const preservedRow = preserved.find((r) => r.file === '.agents/skills/signon/SKILL.md');
+    expect(preservedRow?.action).toBe('skipped');
+    expect(preservedRow?.err).toBeTruthy();
+    expect(fs.readFileSync(twin, 'utf-8')).toBe('# my own signon\n');
+
+    const forced = await distributeClaudeSkills(tmpDir, ['.agents'], { forceSkillRefresh: true });
+    const forcedRow = forced.find((r) => r.file === '.agents/skills/signon/SKILL.md');
+    expect(forcedRow?.action).toBe('merged');
+    expect(forcedRow?.summaryActionOverride).toMatch(/Force-overwritten/);
+    expect(managedBlock(fs.readFileSync(twin, 'utf-8'))).toBe(managedBlock(SIGNON_SKILL_CONTENT));
+  });
+
+  it('writes no twin where the init cwd has no .agents directory, and says so in one row', async () => {
+    const results = await distributeClaudeSkills(tmpDir, ['.claude', '.agents']);
+    expect(fs.existsSync(path.join(tmpDir, '.agents'))).toBe(false);
+    for (const skill of DISTRIBUTED_CLAUDE_SKILLS) {
+      expect(fs.existsSync(path.join(tmpDir, '.claude', 'skills', skill.name, 'SKILL.md'))).toBe(
+        true,
+      );
+    }
+    const skipped = results.filter((r) => r.file.startsWith('.agents/'));
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]?.action).toBe('skipped');
+    expect(skipped[0]?.summaryActionOverride).toMatch(/no \.agents\/ directory at the init cwd/);
+  });
+
+  it('treats an .agents that is not a directory as one disclosed skipped row, not four write errors', async () => {
+    fs.writeFileSync(path.join(tmpDir, '.agents'), 'not a directory\n');
+    const results = await distributeClaudeSkills(tmpDir, ['.agents']);
+    expect(results).toHaveLength(1);
+    expect(results[0]?.action).toBe('skipped');
+    expect(results[0]?.err).toBeUndefined();
+    expect(results[0]?.summaryActionOverride).toMatch(/not a directory/);
+    expect(fs.readFileSync(path.join(tmpDir, '.agents'), 'utf-8')).toBe('not a directory\n');
+  });
+
+  it('is idempotent: a second run reports every twin as unchanged, and the .claude-only root never touches .agents', async () => {
+    fs.mkdirSync(path.join(tmpDir, '.agents'), { recursive: true });
+    await distributeClaudeSkills(tmpDir, ['.claude', '.agents']);
+    const second = await distributeClaudeSkills(tmpDir, ['.claude', '.agents']);
+    const twins = second.filter((r) => r.file.startsWith('.agents/skills/'));
+    expect(twins).toHaveLength(DISTRIBUTED_CLAUDE_SKILLS.length);
+    for (const row of twins) expect(row.action, row.file).toBe('exists');
+    // The Claude installer's own call writes the .claude root only: no
+    // .agents row of any kind, so a repository without the directory hears
+    // about it once, from initCommand's twin step, never from the installer.
+    const claudeOnly = await distributeClaudeSkills(tmpDir, ['.claude']);
+    expect(claudeOnly.some((r) => r.file.startsWith('.agents/'))).toBe(false);
   });
 });
 
@@ -3977,8 +4719,9 @@ describe('Distributed skill constants match source-of-truth (mmnto-ai/totem#1890
   });
 
   // ── vendor-neutral .agents/skills mirror (mmnto-ai/totem#2532 slice 1) ──
-  // Until `totem init` learns the surface (slice 2) and the agents-skills
-  // parity-manifest row arms, THIS lock is the only CI sensor keeping the
+  // `totem init` writes this surface since mmnto-ai/totem#2899 (the
+  // mmnto-ai/totem#2788 slice-2 charter) and the agents-skills parity row is
+  // armed; THIS lock is the in-repo CI sensor keeping the
   // .agents byte-copies from rotting when a skill's canonical content changes
   // (slice-1 falsification round, F3).
   it('every DISTRIBUTED_CLAUDE_SKILLS constant matches its .agents/skills byte-copy', () => {
@@ -4215,6 +4958,95 @@ describe('Distributed skill constants match source-of-truth (mmnto-ai/totem#1890
     expect(REVIEW_REPLY_SKILL_CONTENT).toMatch(/EXECUTES `totem review --covariate`/);
   });
 
+  // mmnto-ai/totem#2890: what a seat does AFTER a trigger — confirm each invoked
+  // bot's review against the review object (or summary comment) for THIS head,
+  // never a green commit status; a chat reply or silence is not a pass, the pass
+  // is a standalone re-trigger; wait one acknowledgement window or record the
+  // late acknowledgement. The section sits BEFORE Phase 1 (the read precedes the
+  // triage) and names the executable read, like every other step in this skill.
+  it('REVIEW_REPLY_SKILL_CONTENT confirms each invoked review on the head before Phase 1 (mmnto-ai/totem#2890)', () => {
+    const heading = "## Before Phase 1: confirm each invoked bot's review is on the head";
+    const start = REVIEW_REPLY_SKILL_CONTENT.indexOf(heading);
+    const phase1 = REVIEW_REPLY_SKILL_CONTENT.indexOf('## Phase 1: Fetch & Categorize');
+    // Assert PRESENCE first: an absent needle indexes to -1, which is less than
+    // any present one and would pass an ordering check vacuously.
+    expect(start).toBeGreaterThan(-1);
+    expect(phase1).toBeGreaterThan(start);
+    const section = REVIEW_REPLY_SKILL_CONTENT.slice(start, phase1);
+    // Clause 1: the review object or summary comment for the sha, never a status.
+    expect(section).toMatch(/review object for THIS head sha/);
+    // The summary-comment half is the only half that covers Greptile, and it
+    // matches by the sha the comment's body names, never by its timestamp
+    // (an in-place re-review does not advance created_at).
+    expect(section).toMatch(/or the bot's summary comment for that sha/);
+    expect(section).toMatch(/Last reviewed commit/);
+    expect(section).toMatch(/never by the comment's timestamp/);
+    expect(section).toMatch(/never a green commit status on the head/);
+    // The doctrine's carve-outs travel with the rule.
+    expect(section).toMatch(/Greptile Review/);
+    expect(section).toMatch(/GCA posted neither a status nor a check run/);
+    // Executable (a fenced command), not merely mentioned in prose — and read
+    // in full (the reviews endpoint paginates). Both halves of the comparison
+    // are PRINTED, never improvised: the head sha first, then every review's sha.
+    expect(section).toContain(
+      '```bash\ngh pr view $ARGUMENTS --json headRefOid --jq .headRefOid\ngh api --paginate "repos/{owner}/{repo}/pulls/$ARGUMENTS/reviews" --jq',
+    );
+    // The summary-comment half is executable too — one read per bot, each
+    // printing the sha the comment's own body names (Greptile's `Last reviewed
+    // commit` link; CodeRabbit's `final_review_risk_coverage` marker), after the
+    // reviews read and inside the same fence.
+    const commentsRead =
+      'gh api --paginate "repos/{owner}/{repo}/issues/$ARGUMENTS/comments" --jq ';
+    const greptileRead =
+      'select(.user.login == "greptile-apps[bot]") | .body | capture("Last reviewed commit:.*?/commit/(?<sha>[0-9a-f]{40})") | .sha';
+    const coderabbitRead =
+      'select(.user.login == "coderabbitai[bot]") | .body | capture("coveredCommitId.:.(?<sha>[0-9a-f]{40})") | .sha';
+    expect(section).toContain(commentsRead + "'.[] | " + greptileRead + "'");
+    expect(section).toContain(commentsRead + "'.[] | " + coderabbitRead + "'");
+    const fenceClose = section.indexOf('\n```\n', section.indexOf('```bash'));
+    expect(fenceClose).toBeGreaterThan(-1);
+    expect(section.indexOf(greptileRead)).toBeGreaterThan(
+      section.indexOf('/pulls/$ARGUMENTS/reviews'),
+    );
+    expect(section.indexOf(coderabbitRead)).toBeGreaterThan(section.indexOf(greptileRead));
+    expect(section.indexOf(coderabbitRead)).toBeLessThan(fenceClose);
+    // Clause 2: silence is not a pass; the pass is a standalone re-trigger, not a re-invoke.
+    expect(section).toMatch(/not a pass/);
+    expect(section).toMatch(/standalone re-trigger/);
+    expect(section).toMatch(/not a re-invoke/);
+    // Clause 3: the window is anchored, and the late acknowledgement is recorded.
+    expect(section).toMatch(/acknowledgement window \(about 12 minutes from the trigger\)/);
+    expect(section).toMatch(/record the late acknowledgement/);
+  });
+
+  // mmnto-ai/totem#2903: the Phase 1 invocation names the bin explicitly. A bare
+  // `pnpm totem …` is neither a declared script nor `pnpm exec` of a bin — it
+  // rides pnpm's shim fallback, which opened a `cmd` banner instead of the
+  // triage on a Windows consumer.
+  it('REVIEW_REPLY_SKILL_CONTENT invokes the triage through `pnpm exec totem`, never a bare `pnpm totem` (mmnto-ai/totem#2903)', () => {
+    const phase1 = REVIEW_REPLY_SKILL_CONTENT.indexOf('## Phase 1: Fetch & Categorize');
+    const phase2 = REVIEW_REPLY_SKILL_CONTENT.indexOf('## Phase 2: Execute Actions');
+    expect(phase1).toBeGreaterThan(-1);
+    expect(phase2).toBeGreaterThan(phase1);
+    const section = REVIEW_REPLY_SKILL_CONTENT.slice(phase1, phase2);
+    // Executable: the fenced command names the bin through `pnpm exec`.
+    expect(section).toContain('```bash\npnpm exec totem triage-pr $ARGUMENTS\n```');
+    // Both node-path forms travel with it: the installed package (the form the
+    // consumer exhibit proved) and a checkout whose workspace build is the
+    // intended binary.
+    expect(section).toContain('node node_modules/@mmnto/cli/dist/index.js triage-pr $ARGUMENTS');
+    expect(section).toContain('node packages/cli/dist/index.js triage-pr $ARGUMENTS');
+    // And no command line anywhere in the skill invokes the bare form. The prose
+    // may NAME it (it explains why the explicit form is the one to run); an
+    // invocation is a line whose command is the bare form — indented (the
+    // postmerge skill indents its fences), behind a `$ ` or `> ` prompt, or
+    // with any run of spaces between the two words.
+    const bareInvocations = REVIEW_REPLY_SKILL_CONTENT.split('\n').filter((line) =>
+      /^\s*(?:[$>]\s*)?pnpm\s+totem\b/.test(line),
+    );
+    expect(bareInvocations).toEqual([]);
+  });
+
   // mmnto-ai/totem#2841 R3: the round's LAST operator-gated action is resolving
   // the threads the disposition just answered — the disposition comment IS the
   // evidence `totem resolve-threads` reads, so the step sits inside the
@@ -4263,6 +5095,155 @@ describe('Distributed skill constants match source-of-truth (mmnto-ai/totem#1890
     expect(applyAt).toBeGreaterThanOrEqual(0);
     expect(dryAt).toBeLessThan(applyAt);
   });
+});
+
+// ─── --pilot's register says what the run did (mmnto-ai/totem#2815) ──────────
+// Each test asserts the message arm AND the state on disk it describes, so a message
+// that drifts from the mechanism fails. The pre-fix code printed one banner
+// unconditionally ("Pilot mode enabled (14 days / 50 pushes). Hooks will warn instead
+// of block."), so every arm assertion below fails on it. `log.*` writes to stderr.
+describe('initCommand --pilot register (mmnto-ai/totem#2815)', () => {
+  let tmpDir: string;
+  let originalCwd: string;
+  let stderr: string[];
+  const savedIsTTY = process.stdin.isTTY;
+  const savedEnv = {
+    OPENAI_API_KEY: process.env['OPENAI_API_KEY'],
+    GEMINI_API_KEY: process.env['GEMINI_API_KEY'],
+    GOOGLE_API_KEY: process.env['GOOGLE_API_KEY'],
+  };
+  const OLD_PROMISE = ['Hooks will warn instead of block', '14 days / 50 pushes'];
+  const output = () => stderr.join('\n');
+  const statePath = () => path.join(tmpDir, '.totem', 'pilot-state.json');
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-init-pilot-'));
+    originalCwd = process.cwd();
+    delete process.env['OPENAI_API_KEY'];
+    delete process.env['GEMINI_API_KEY'];
+    delete process.env['GOOGLE_API_KEY'];
+    process.chdir(tmpDir);
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    stderr = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.chdir(originalCwd);
+    cleanTmpDir(tmpDir);
+    Object.defineProperty(process.stdin, 'isTTY', { value: savedIsTTY, configurable: true });
+    for (const [key, val] of Object.entries(savedEnv)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  });
+
+  it('a TypeScript fixture: the did-not-take arm, and the generated totem.config.ts carries no pilot key (mmnto-ai/totem#3083)', async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'package.json'),
+      '{"name":"pilot-fixture","version":"0.0.0","private":true}\n',
+      'utf-8',
+    );
+    // The non-bare path probes the Ollama floor, a real fetch to localhost:11434 with
+    // a 3 s timeout; refuse it so the test depends on no local service.
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('ECONNREFUSED'));
+    await initCommand({ pilot: true, yes: true });
+    const configPath = path.join(tmpDir, 'totem.config.ts');
+    expect(fs.existsSync(configPath)).toBe(true);
+    // The injection is a silent no-op on this format today (mmnto-ai/totem#3083): the
+    // message must say so, and the file must agree.
+    expect(fs.readFileSync(configPath, 'utf-8')).not.toContain('pilot');
+    expect(output()).toContain('the generated totem.config.ts did not take pilot: true');
+    expect(output()).toContain('mmnto-ai/totem#3083');
+    expect(output()).toContain('.totem/pilot-state.json initialised');
+    expect(fs.existsSync(statePath())).toBe(true);
+    for (const old of OLD_PROMISE) expect(output()).not.toContain(old);
+  }, 60000);
+
+  it('a bare (yaml) init: the written arm, and totem.yaml carries pilot: true', async () => {
+    await initCommand({ bare: true, pilot: true, yes: true });
+    expect(fs.readFileSync(path.join(tmpDir, 'totem.yaml'), 'utf-8')).toContain('pilot: true');
+    expect(output()).toContain('pilot: true written into the generated config');
+    expect(output()).toContain('.totem/pilot-state.json initialised');
+    expect(output()).toContain('The git hooks are NOT affected');
+    for (const old of OLD_PROMISE) expect(output()).not.toContain(old);
+  }, 60000);
+
+  it('a Rust fixture (toml): the written arm quotes the line the toml format takes, and totem.toml carries it', async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'Cargo.toml'),
+      '[package]\nname = "pilot-fixture"\nversion = "0.0.0"\n',
+      'utf-8',
+    );
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('ECONNREFUSED'));
+    await initCommand({ pilot: true, yes: true });
+    expect(fs.readFileSync(path.join(tmpDir, 'totem.toml'), 'utf-8')).toContain('\npilot = true\n');
+    expect(output()).toContain('pilot = true written into the generated config');
+    expect(output()).not.toContain('pilot: true written');
+    expect(output()).toContain('.totem/pilot-state.json initialised');
+  }, 60000);
+
+  it('a re-run over an existing config and a valid state file: left as it is, already present, bytes unchanged', async () => {
+    await initCommand({ bare: true, pilot: true, yes: true });
+    const before = fs.readFileSync(statePath(), 'utf-8');
+    stderr.length = 0;
+    await initCommand({ bare: true, pilot: true, yes: true });
+    expect(output()).toContain('the existing config is left as it is');
+    expect(output()).toContain('.totem/pilot-state.json already present');
+    expect(fs.readFileSync(statePath(), 'utf-8')).toBe(before);
+  }, 60000);
+
+  it('a garbage state file: re-initialised, and the file is rewritten to a valid state', async () => {
+    await initCommand({ bare: true, pilot: true, yes: true });
+    fs.writeFileSync(statePath(), 'garbage', 'utf-8');
+    stderr.length = 0;
+    await initCommand({ bare: true, pilot: true, yes: true });
+    expect(output()).toContain(
+      '.totem/pilot-state.json re-initialised (the existing file was invalid)',
+    );
+    const state = JSON.parse(fs.readFileSync(statePath(), 'utf-8'));
+    expect(typeof state.startedAt).toBe('string');
+    expect(state.pushCount).toBe(0);
+  }, 60000);
+
+  it('an unreadable state file: the run does not stop, and the file is re-initialised', async () => {
+    await initCommand({ bare: true, pilot: true, yes: true });
+    // An existing file the process cannot read (permissions, a lock) cannot be staged
+    // portably: the node:fs seam above refuses the read while the file carries the
+    // sentinel and passes through once readPilotState's atomic rewrite has replaced it.
+    fs.writeFileSync(statePath(), 'LOCKED', 'utf-8');
+    fsControl.unreadable = { suffix: 'pilot-state.json', whileBytes: 'LOCKED' };
+    onTestFinished(() => {
+      fsControl.unreadable = null;
+    });
+    expect(() => fs.readFileSync(statePath(), 'utf-8')).toThrow('EACCES');
+    stderr.length = 0;
+    await initCommand({ bare: true, pilot: true, yes: true });
+    expect(output()).toContain(
+      '.totem/pilot-state.json re-initialised (the existing file could not be read)',
+    );
+    const state = JSON.parse(fs.readFileSync(statePath(), 'utf-8'));
+    expect(typeof state.startedAt).toBe('string');
+    expect(state.pushCount).toBe(0);
+  }, 60000);
+
+  it('--global --pilot says the flag is ignored there and writes no pilot state', async () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-pilot-home-'));
+    onTestFinished(() => cleanTmpDir(fakeHome));
+    await initCommand({ global: true, pilot: true, _homeDir: fakeHome });
+    expect(output()).toContain('--pilot is ignored with --global');
+    expect(fs.existsSync(path.join(fakeHome, '.totem', 'pilot-state.json'))).toBe(false);
+  }, 60000);
+
+  it('without --pilot nothing about the pilot register is printed', async () => {
+    await initCommand({ bare: true, yes: true });
+    expect(output()).not.toContain('Pilot flag recorded');
+    expect(fs.existsSync(statePath())).toBe(false);
+    for (const old of OLD_PROMISE) expect(output()).not.toContain(old);
+  }, 60000);
 });
 
 // ─── The public AGENTS.md floor (mmnto-ai/totem-strategy#619) ─────────
@@ -4735,5 +5716,192 @@ describe('scaffoldAgentsFloor', () => {
     const result = scaffoldAgentsFloor(tmpDir, 'x');
     expect(result.action).toBe('refreshed');
     expect(result.err).toContain('a managed span by definition');
+  });
+});
+
+// ─── .gitignore: Totem's local state (mmnto-ai/totem#3004) ──────────────────
+
+describe('ensureTotemGitignore', () => {
+  const LOCAL_STATE = [
+    '.totem/ledger/',
+    '.totem/cache/',
+    '.totem/temp/',
+    '.totem/*.jsonl',
+    '.totem/sync.lock',
+    '.totem/sync.lock.*',
+    '.totem/index-manifest.json',
+    '.totem/installed-packs.json',
+    '.totem/review-extensions.txt',
+  ];
+  let tmpDir: string;
+
+  const readGitignore = () => fs.readFileSync(path.join(tmpDir, '.gitignore'), 'utf-8');
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'totem-gitignore-'));
+  });
+
+  afterEach(() => {
+    cleanTmpDir(tmpDir);
+  });
+
+  it('pins the local-state entry list', () => {
+    expect([...TOTEM_LOCAL_STATE_IGNORES]).toEqual(LOCAL_STATE);
+  });
+
+  it('creates .gitignore with every Totem entry in a fresh directory', () => {
+    const summary = ensureTotemGitignore(tmpDir);
+    const lines = readGitignore().split('\n');
+    for (const entry of ['.lancedb/', '.totem/secrets.json', ...LOCAL_STATE]) {
+      expect(lines, entry).toContain(entry);
+    }
+    expect(summary).toHaveLength(1);
+    expect(summary[0]!.action).toMatch(/^Created with /);
+  });
+
+  it('adds only the missing lines to an existing .gitignore and leaves the rest untouched', () => {
+    const original = [
+      'node_modules/',
+      '# Totem',
+      '.lancedb/',
+      '.totem/secrets.json',
+      '.totem/ledger/',
+      '.totem/*.jsonl',
+      'dist/',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), original, 'utf-8');
+
+    const summary = ensureTotemGitignore(tmpDir);
+    const after = readGitignore();
+
+    expect(after.startsWith(original)).toBe(true);
+    const added = after
+      .slice(original.length)
+      .split('\n')
+      .filter((line) => line.length > 0);
+    expect(added).toEqual(
+      LOCAL_STATE.filter((entry) => entry !== '.totem/ledger/' && entry !== '.totem/*.jsonl'),
+    );
+    expect(summary).toHaveLength(1);
+    expect(summary[0]!.action).toContain('.totem/cache/');
+    expect(summary[0]!.action).not.toContain('.totem/ledger/');
+  });
+
+  it('adds nothing on a second run', () => {
+    ensureTotemGitignore(tmpDir);
+    const first = readGitignore();
+    const summary = ensureTotemGitignore(tmpDir);
+    expect(readGitignore()).toBe(first);
+    expect(summary).toEqual([]);
+  });
+
+  it('derives the patterns from the configured totemDir beside the default set', () => {
+    expect(totemLocalStateIgnores('state/totem')).toEqual(
+      LOCAL_STATE.map((entry) => entry.replace('.totem/', 'state/totem/')),
+    );
+
+    // The default directory rides beside a configured one: add-secret and the
+    // installed session-start hooks write under .totem/ whatever the config names.
+    const summary = ensureTotemGitignore(tmpDir, 'state/totem');
+    const lines = readGitignore().split('\n');
+    for (const entry of ['state/totem/ledger/', 'state/totem/secrets.json', '.lancedb/']) {
+      expect(lines, entry).toContain(entry);
+    }
+    for (const entry of ['.totem/secrets.json', ...LOCAL_STATE]) {
+      expect(lines, entry).toContain(entry);
+    }
+    expect(summary).toHaveLength(1);
+    expect(summary[0]!.action).toContain('state/totem/secrets.json');
+  });
+
+  it('writes only the default lines, and says so, for a totemDir that would read as a pattern', () => {
+    const summary = ensureTotemGitignore(tmpDir, '#state');
+    const lines = readGitignore().split('\n');
+    expect(lines).toContain('.totem/ledger/');
+    expect(lines.some((line) => line.startsWith('#state'))).toBe(false);
+    expect(summary.map((entry) => entry.action)).toEqual([
+      expect.stringMatching(/^Skipped the local-state lines for totemDir '#state'/),
+      expect.stringMatching(/^Created with /),
+    ]);
+  });
+
+  it('refuses the repository root as the state directory: no root-level cache/ or *.jsonl ignore', () => {
+    // `.` is the global profile's spelling and the schema admits it for a project;
+    // written as patterns it would ignore the project's own root files.
+    const summary = ensureTotemGitignore(tmpDir, '.');
+    const lines = readGitignore().split('\n');
+    expect(lines).toContain('.totem/ledger/');
+    expect(lines.some((line) => line.startsWith('/'))).toBe(false);
+    expect(lines).not.toContain('cache/');
+    expect(lines).not.toContain('*.jsonl');
+    expect(summary[0]!.action).toMatch(/^Skipped the local-state lines for totemDir '\.'/);
+  });
+
+  it('puts the secrets line under the header when only the vector store line is present', () => {
+    // The pre-fold writer appended the secrets line above the header it then wrote.
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.lancedb/\n', 'utf-8');
+
+    ensureTotemGitignore(tmpDir);
+    const lines = readGitignore().split('\n');
+
+    expect(lines.filter((line) => line === '# Totem')).toHaveLength(1);
+    expect(lines.indexOf('# Totem')).toBeLessThan(lines.indexOf('.totem/secrets.json'));
+  });
+
+  it('never writes an exclusion over an explicit re-inclusion', () => {
+    const original = ['# Totem', '.lancedb/', '.totem/secrets.json', '!.totem/ledger/', ''].join(
+      '\n',
+    );
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), original, 'utf-8');
+
+    const summary = ensureTotemGitignore(tmpDir);
+    const after = readGitignore();
+
+    expect(after.startsWith(original)).toBe(true);
+    expect(after.slice(original.length).split('\n')).not.toContain('.totem/ledger/');
+    expect(summary).toHaveLength(1);
+    expect(summary[0]!.action).not.toContain('.totem/ledger/');
+    expect(summary[0]!.action).toContain('.totem/cache/');
+  });
+
+  it('writes the whole block under one header when the file has rules but no Totem block', () => {
+    const original = 'node_modules/\n';
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), original, 'utf-8');
+
+    const summary = ensureTotemGitignore(tmpDir);
+    const after = readGitignore();
+    const lines = after.split('\n');
+
+    expect(after.startsWith(original)).toBe(true);
+    expect(lines.filter((line) => line === '# Totem')).toHaveLength(1);
+    expect(lines).toContain('.lancedb/');
+    expect(lines).toContain('.totem/secrets.json');
+    expect(summary.map((entry) => entry.action)).toEqual([
+      'Added .lancedb/ exclusion',
+      'Added .totem/secrets.json exclusion',
+      expect.stringMatching(/^Added Totem local-state exclusions: /),
+    ]);
+  });
+
+  it('keeps one header when the Totem block exists without the vector store line', () => {
+    // The pre-3004 `.lancedb/` append wrote its own header without looking for one.
+    const original = ['# Totem', '.totem/secrets.json', ''].join('\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), original, 'utf-8');
+
+    ensureTotemGitignore(tmpDir);
+    const lines = readGitignore().split('\n');
+
+    expect(lines.filter((line) => line === '# Totem')).toHaveLength(1);
+    expect(lines).toContain('.lancedb/');
+  });
+
+  it('separates the block from a file that ends without a newline', () => {
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), 'dist/', 'utf-8');
+
+    ensureTotemGitignore(tmpDir);
+    const after = readGitignore();
+
+    expect(after.startsWith('dist/\n\n# Totem\n.lancedb/\n')).toBe(true);
   });
 });

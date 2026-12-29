@@ -157,6 +157,19 @@ function markedRepoRoot(basename: string): string {
 }
 
 /**
+ * The `totem` repo as a SENDER sees it (mmnto-ai/totem#2930): `selfRepoRoot`
+ * plus the `.git` toplevel marker the send resolves to and the registered
+ * `totem-claude` seat directory the send refuses to mint. Reader-side fixtures
+ * keep `selfRepoRoot` (the poll and `mail mark` walk to the nearest marker).
+ */
+function senderRepoRoot(): string {
+  const root = selfRepoRoot();
+  mkDir(path.join(root, '.git'));
+  mkDir(path.join(root, '.totem', 'orchestration', 'totem-claude'));
+  return root;
+}
+
+/**
  * Build a frontmatter-only dispatch (zero blank lines) carrying the whole
  * message in an oversized `subject:` — the cohort adr-098 shape whose
  * silent drop is the mmnto-ai/totem#2118 regression class (observed live
@@ -829,6 +842,8 @@ describe('pollMail — lifecycle-aware broadcast denominators (mmnto-ai/totem#25
       date: DATE,
       subject,
       filePath: path.join(workspace, repo, '.totem', 'orchestration', sender, 'outbox', file),
+      // Additive field (mmnto-ai/totem#2887): every fixture here carries a body.
+      bodyEmpty: false,
     });
 
     expect(poll({ env: TWO_SEATS })).toEqual({
@@ -1560,13 +1575,14 @@ describe('pollMail — subdirectory workspace derivation (mmnto-ai/totem#2312)',
     expect(result.mail[0]!.subject).toBe('from a subdir');
   });
 
-  it('also anchors on a `.git` marker (dir) with no `.totem` at the root', () => {
+  it('anchors on a `.git` marker (dir) from a deep subdirectory when the root carries `.totem`', () => {
     // `.git` created as a plain directory via fs — never a git spawn (Windows
-    // leaves a temp-cwd git process undeletable). Root has ONLY `.git` (no
-    // `.totem`), so this isolates the `.git`-marker arm; basename `totem`
-    // resolves self via the cohort map even without a `.totem/orchestration` tree.
+    // leaves a temp-cwd git process undeletable). The `.git` arm of the walk
+    // is what anchors here (no `.totem` between the start and the root);
+    // basename `totem` resolves self via the cohort map.
     const repoRoot = mkDir(path.join(workspace, 'totem'));
     fs.mkdirSync(path.join(repoRoot, '.git'));
+    mkDir(path.join(repoRoot, '.totem'));
     const subdir = mkDir(path.join(repoRoot, 'src', 'deep'));
     writeOutbox('totem-strategy', 'strategy-claude', [
       { name: '2026-05-18T1800Z-totem-claude.md', to: 'totem-claude', subject: 'git-marked' },
@@ -1578,6 +1594,27 @@ describe('pollMail — subdirectory workspace derivation (mmnto-ai/totem#2312)',
     expect(result.selfAgents.agents).toContain('totem-claude');
     expect(result.mail).toHaveLength(1);
     expect(result.mail[0]!.subject).toBe('git-marked');
+  });
+
+  it('a `.git` toplevel with no `.totem/` is REFUSED — a repository that is not a Totem repository, as the send refuses it (mmnto-ai/totem#2968)', () => {
+    // Until this fix the poll served it (an empty roster read as clean) and a
+    // mark from it minted `<repo>/.totem/orchestration/<seat>/processed/`.
+    const repoRoot = mkDir(path.join(workspace, 'plain'));
+    fs.mkdirSync(path.join(repoRoot, '.git'));
+    const subdir = mkDir(path.join(repoRoot, 'src'));
+    let thrown: unknown;
+    try {
+      pollMail({ repoRoot: subdir, env: {}, allSeats: true });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(TotemError);
+    const refusal = thrown as TotemError;
+    expect(refusal.code).toBe('REPO_ROOT_REFUSED');
+    expect(refusal.message).toContain('not a totem repository');
+    expect(refusal.message).toContain(path.resolve(repoRoot));
+    expect(refusal.recoveryHint).toContain('totem init');
+    expect(fs.existsSync(path.join(repoRoot, '.totem'))).toBe(false);
   });
 
   it('a marker-less start dir resolves to its nearest marked ancestor (no garbage; deterministic)', () => {
@@ -1592,18 +1629,67 @@ describe('pollMail — subdirectory workspace derivation (mmnto-ai/totem#2312)',
     expect(result.workspace).toBe(path.resolve(tmpRoot)); // parent of anchor-repo
   });
 
-  it('a marker-less start dir falls back to the given dir when the ancestry is marker-free', () => {
-    // The literal pre-#2312 behavior: `findTotemRepoRootSync` returns null ⇒
-    // repoRoot stays the given dir ⇒ workspace = its parent. Guarded like
-    // findRepoRootSync's own null-case test — some dev hosts nest tmp under a
-    // marker (e.g. `~/.totem`), where the walk anchors upward instead.
+  it('a marker-less start is REFUSED before any scan — never an empty workspace read as clean (mmnto-ai/totem#2946)', (ctx) => {
+    // The old fallback used the start itself: repoRoot = the bare dir, workspace
+    // = its parent, nothing enumerated, "inbox clean" rendered. A host whose
+    // temp ancestry carries a marker (a phantom `%TEMP%/.totem`, say) cannot
+    // build the case — skipped VISIBLY, never asserted vacuously.
     const bare = mkDir(path.join(tmpRoot, 'bare-parent', 'bare-repo'));
-    const result = pollMail({ repoRoot: bare, env: {} });
-    if (findTotemRepoRootSync(bare) === null) {
-      expect(result.workspace).toBe(path.resolve(path.join(tmpRoot, 'bare-parent')));
-    } else {
-      expect(path.isAbsolute(result.workspace)).toBe(true);
+    if (findTotemRepoRootSync(bare) !== null) {
+      ctx.skip();
+      return;
     }
+    let thrown: unknown;
+    try {
+      pollMail({ repoRoot: bare, env: {} });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(TotemError);
+    const refusal = thrown as TotemError;
+    expect(refusal.code).toBe('REPO_ROOT_REFUSED');
+    expect(refusal.message).toContain(path.resolve(bare));
+    expect(refusal.message).toContain('mmnto-ai/totem#2946');
+    expect(refusal.recoveryHint).toContain('totem mail');
+  });
+
+  it('a stray .totem/ under a subdirectory no longer captures the poll — the toplevel wins (mmnto-ai/totem#2938)', () => {
+    const repoRoot = mkDir(path.join(workspace, 'totem'));
+    fs.mkdirSync(path.join(repoRoot, '.git'));
+    mkDir(path.join(repoRoot, '.totem'));
+    mkDir(path.join(repoRoot, 'packages', 'cli', '.totem', 'temp'));
+    const start = mkDir(path.join(repoRoot, 'packages', 'cli', 'src'));
+    writeOutbox('totem-strategy', 'strategy-claude', [
+      { name: '2026-05-18T1810Z-totem-claude.md', to: 'totem-claude', subject: 'past the stray' },
+    ]);
+    // Before the toplevel rule the walk stopped at packages/cli/.totem: repoRoot
+    // = packages/cli, workspace = packages/, nothing enumerated, inbox "clean".
+    const result = pollMail({ repoRoot: start, env: {}, allSeats: true });
+    expect(result.workspace).toBe(path.resolve(workspace));
+    expect(result.mail.map((m) => m.subject)).toEqual(['past the stray']);
+  });
+
+  it('a linked worktree is REFUSED, naming the resident its .git file points at (mmnto-ai/totem#2968)', () => {
+    const resident = selfRepoRoot();
+    mkDir(path.join(resident, '.git', 'worktrees', 'wt'));
+    const wt = mkDir(path.join(tmpRoot, 'worktrees', 'totem-wt'));
+    mkDir(path.join(wt, '.totem'));
+    const start = mkDir(path.join(wt, 'src'));
+    fs.writeFileSync(
+      path.join(wt, '.git'),
+      `gitdir: ${path.join(resident, '.git', 'worktrees', 'wt')}\n`,
+    );
+    let thrown: unknown;
+    try {
+      pollMail({ repoRoot: start, env: SELF_CLAUDE });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(TotemError);
+    const refusal = thrown as TotemError;
+    expect(refusal.code).toBe('REPO_ROOT_REFUSED');
+    expect(refusal.message).toContain('mmnto-ai/totem#2968');
+    expect(refusal.recoveryHint).toContain(path.resolve(resident));
   });
 });
 
@@ -1831,7 +1917,7 @@ describe('pollMail — bounded header reads (mmnto-ai/totem#2144)', () => {
 
 describe('mailSend — workspace-known recipients (mmnto-ai/totem#2141)', () => {
   it('a dir-registered seat in any workspace repo is a known recipient (no unknown-recipient warning)', () => {
-    const repoRoot = selfRepoRoot();
+    const repoRoot = senderRepoRoot();
     mkDir(path.join(workspace, 'other-repo', '.totem', 'orchestration', 'totem-codex'));
     const result = mailSend({
       to: 'totem-codex',
@@ -1847,7 +1933,7 @@ describe('mailSend — workspace-known recipients (mmnto-ai/totem#2141)', () => 
   });
 
   it('an unregistered recipient still warns (advisory, inv6 — the dispatch writes anyway)', () => {
-    const repoRoot = selfRepoRoot();
+    const repoRoot = senderRepoRoot();
     const result = mailSend({
       to: 'nobody-anywhere',
       subject: 'typo check',
@@ -2307,8 +2393,17 @@ describe('parseHeader — timestamp:/date: precedence (mmnto-ai/totem#2042)', ()
 
 describe('mailSend — actuator (mmnto-ai/totem#2042)', () => {
   const fixedClock = (): Date => new Date('2026-06-09T17:34:37.127Z');
-  function sendRepo(basename = 'totem'): string {
-    return mkDir(path.join(workspace, basename));
+  // A send lands only in the repository TOPLEVEL that hosts the seat
+  // (mmnto-ai/totem#2930): `.git` is what the send resolves to, `.totem/` is
+  // what `totem init` leaves, and the seat directory is what `totem seat add`
+  // registers — the send refuses to mint one. `seat: null` builds a repo that
+  // hosts nobody (the unresolvable-self case).
+  function sendRepo(basename = 'totem', seat: string | null = 'totem-claude'): string {
+    const root = mkDir(path.join(workspace, basename));
+    mkDir(path.join(root, '.git'));
+    mkDir(path.join(root, '.totem'));
+    if (seat !== null) mkDir(path.join(root, '.totem', 'orchestration', seat));
+    return root;
   }
 
   it('writes a v0.4-compliant dispatch the poller reads back (sensor↔actuator round-trip)', () => {
@@ -2351,6 +2446,7 @@ describe('mailSend — actuator (mmnto-ai/totem#2042)', () => {
       to: 'totem-typoo',
       subject: 's',
       from: 'totem-claude',
+      body: 'body',
       repoRoot: sendRepo(),
       env: {},
       now: fixedClock,
@@ -2365,6 +2461,7 @@ describe('mailSend — actuator (mmnto-ai/totem#2042)', () => {
       to: 'broadcast',
       subject: 's',
       from: 'totem-claude',
+      body: 'body',
       repoRoot: sendRepo(),
       env: {},
       now: fixedClock,
@@ -2381,7 +2478,7 @@ describe('mailSend — actuator (mmnto-ai/totem#2042)', () => {
 
   it('hard-errors on unresolvable self (never writes .../undefined/outbox)', () => {
     expect(() =>
-      mailSend({ to: 'x', subject: 's', repoRoot: sendRepo('not-a-cohort-repo'), env: {} }),
+      mailSend({ to: 'x', subject: 's', repoRoot: sendRepo('not-a-cohort-repo', null), env: {} }),
     ).toThrow(/cannot resolve a sender/);
   });
 
@@ -2415,6 +2512,7 @@ describe('mailSend — actuator (mmnto-ai/totem#2042)', () => {
       to: 'strategy-claude',
       subject: 'same slug here',
       from: 'totem-claude',
+      body: 'body',
       repoRoot: repo,
       env: {},
       now: fixedClock,
@@ -2433,6 +2531,7 @@ describe('mailSend — actuator (mmnto-ai/totem#2042)', () => {
       to: 'strategy-claude',
       subject: 's',
       from: 'totem-claude',
+      body: 'body',
       repoRoot: repo,
       env: {},
       now: fixedClock,
@@ -2530,6 +2629,7 @@ describe('mailSend — actuator (mmnto-ai/totem#2042)', () => {
       to: 'strategy-claude',
       subject: 'shadow probe',
       from: 'totem-claude',
+      body: 'body',
       repoRoot: repo,
       env: {},
       now: fixedClock,
@@ -2589,7 +2689,8 @@ describe('mailReply — sugar (mmnto-ai/totem#2042)', () => {
       // Marker-bearing root: markSource resolves the repo root via the shared
       // walk-up resolver (CR @1480), so a marker-less fixture would climb to a
       // host ancestor `.totem`.
-      repoRoot: selfRepoRoot(),
+      repoRoot: senderRepoRoot(),
+      body: 'body',
       env: {},
       now: fixedClock,
       knownAgents: ['strategy-claude'],
@@ -2622,7 +2723,8 @@ describe('mailReply — sugar (mmnto-ai/totem#2042)', () => {
     fs.writeFileSync(src, '---\nto: totem-claude\nsubject: legacy mail\n---\n\nBody.\n', 'utf-8');
     const res = mailReply(src, {
       from: 'totem-claude',
-      repoRoot: selfRepoRoot(), // marker-bearing (CR @1480 resolver parity)
+      repoRoot: senderRepoRoot(), // toplevel + hosted seat (mmnto-ai/totem#2930)
+      body: 'body',
       env: {},
       now: fixedClock,
       knownAgents: ['strategy-claude'],
@@ -2795,6 +2897,94 @@ describe('markSource — standalone mail mark (mmnto-ai/totem#2396)', () => {
     return broadcast ? path.join(base, '_broadcast', name) : path.join(base, name);
   }
 
+  it('from a subdirectory holding a stray .totem/, the mark lands in the repo root store (mmnto-ai/totem#2938)', () => {
+    const name = '2026-07-16T2200Z-totem-claude-stray.md';
+    const outbox = writeOutbox('totem-strategy', 'strategy-claude', [{ name, to: 'totem-claude' }]);
+    const root = selfRepoRoot();
+    fs.mkdirSync(path.join(root, '.git'));
+    mkDir(path.join(root, 'packages', 'cli', '.totem', 'temp'));
+    const start = mkDir(path.join(root, 'packages', 'cli', 'src'));
+
+    const res = markSource(path.join(outbox, name), { repoRoot: start, env: SOLO });
+    expect(res.markPath).toBe(processedPath('totem-claude', name));
+    // Nothing minted under the stray — the store the poll never drains.
+    expect(fs.existsSync(path.join(root, 'packages', 'cli', '.totem', 'orchestration'))).toBe(
+      false,
+    );
+    expect(poll({ env: SOLO }).mail).toEqual([]);
+  });
+
+  it('from a linked worktree the mark is REFUSED and nothing is minted under it (mmnto-ai/totem#2968)', () => {
+    const name = '2026-07-16T2200Z-totem-claude-wt.md';
+    const outbox = writeOutbox('totem-strategy', 'strategy-claude', [{ name, to: 'totem-claude' }]);
+    const resident = selfRepoRoot();
+    mkDir(path.join(resident, '.git', 'worktrees', 'wt'));
+    const wt = mkDir(path.join(tmpRoot, 'worktrees', 'totem-wt'));
+    mkDir(path.join(wt, '.totem'));
+    fs.writeFileSync(
+      path.join(wt, '.git'),
+      `gitdir: ${path.join(resident, '.git', 'worktrees', 'wt')}\n`,
+    );
+
+    let thrown: unknown;
+    try {
+      markSource(path.join(outbox, name), { repoRoot: wt, env: SOLO });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(TotemError);
+    expect((thrown as TotemError).code).toBe('REPO_ROOT_REFUSED');
+    expect((thrown as TotemError).recoveryHint).toContain(path.resolve(resident));
+    // The phantom store the mmnto-ai/totem#2925 leg reproduced is never minted,
+    // and a refusal consumes nothing: the source stays unread for the seat.
+    expect(fs.existsSync(path.join(wt, '.totem', 'orchestration'))).toBe(false);
+    expect(poll({ env: SOLO }).mail.map((m) => m.file)).toContain(name);
+  });
+
+  it('from a `.git` toplevel with no `.totem/` the mark is REFUSED and nothing is minted there — parity with the send (mmnto-ai/totem#2968)', () => {
+    // Leg 1 on this fix reproduced the hole: a mark from a plain git repository
+    // minted `<repo>/.totem/orchestration/<seat>/processed/`, a store no poll
+    // drains. The send refuses "not a totem repository"; the reader now does.
+    const name = '2026-07-16T2200Z-totem-claude-plain.md';
+    const outbox = writeOutbox('totem-strategy', 'strategy-claude', [{ name, to: 'totem-claude' }]);
+    const plain = mkDir(path.join(workspace, 'plain'));
+    fs.mkdirSync(path.join(plain, '.git'));
+    const start = mkDir(path.join(plain, 'src'));
+
+    let thrown: unknown;
+    try {
+      markSource(path.join(outbox, name), { repoRoot: start, env: SOLO });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(TotemError);
+    expect((thrown as TotemError).code).toBe('REPO_ROOT_REFUSED');
+    expect((thrown as TotemError).message).toContain('not a totem repository');
+    expect((thrown as TotemError).recoveryHint).toContain('totem init');
+    expect(fs.existsSync(path.join(plain, '.totem'))).toBe(false);
+    expect(poll({ env: SOLO }).mail.map((m) => m.file)).toContain(name);
+  });
+
+  it('outside any repository the mark is REFUSED — no phantom processed/ tree (mmnto-ai/totem#2946)', (ctx) => {
+    const name = '2026-07-16T2200Z-totem-claude-bare.md';
+    const outbox = writeOutbox('totem-strategy', 'strategy-claude', [{ name, to: 'totem-claude' }]);
+    const bare = mkDir(path.join(tmpRoot, 'nowhere', 'start'));
+    if (findTotemRepoRootSync(bare) !== null) {
+      // Host ancestry carries a marker: the case cannot be built here —
+      // skipped visibly, never asserted vacuously.
+      ctx.skip();
+      return;
+    }
+    let thrown: unknown;
+    try {
+      markSource(path.join(outbox, name), { repoRoot: bare, env: SOLO });
+    } catch (err) {
+      thrown = err;
+    }
+    expect((thrown as TotemError).code).toBe('REPO_ROOT_REFUSED');
+    expect(fs.existsSync(path.join(bare, '.totem'))).toBe(false);
+  });
+
   it('marks a directed dispatch so a subsequent poll subtracts it (consume-atomicity)', () => {
     const name = '2026-07-16T2200Z-totem-claude-handoff.md';
     const outbox = writeOutbox('totem-strategy', 'strategy-claude', [
@@ -2963,10 +3153,11 @@ describe('mailReply — atomic consume-mark (mmnto-ai/totem#2396)', () => {
 
   it('marks the source processed in the same command as the reply (default; copy under the replying seat)', () => {
     const src = writeSource();
-    const repoRoot = selfRepoRoot(); // marker-bearing (CR @1480 resolver parity)
+    const repoRoot = senderRepoRoot(); // toplevel + hosted seat (mmnto-ai/totem#2930)
     const res = mailReply(src, {
       from: 'totem-claude',
       repoRoot,
+      body: 'body',
       env: {},
       now: fixedClock,
       knownAgents: ['strategy-claude'],
@@ -2996,7 +3187,8 @@ describe('mailReply — atomic consume-mark (mmnto-ai/totem#2396)', () => {
     );
     mailReply(src, {
       from: 'totem-claude',
-      repoRoot: selfRepoRoot(),
+      repoRoot: senderRepoRoot(),
+      body: 'body',
       env: {},
       now: fixedClock,
       knownAgents: ['strategy-claude'],
@@ -3008,7 +3200,7 @@ describe('mailReply — atomic consume-mark (mmnto-ai/totem#2396)', () => {
 
   it('when the mark fails after the reply lands, the error is distinguishable + anti-retry (greptile P1)', () => {
     const src = writeSource();
-    const repoRoot = selfRepoRoot();
+    const repoRoot = senderRepoRoot();
     // Block ONLY the mark write: occupy the seat's `processed/` PATH with a file
     // so markSource's mkdir fails — the reply (a sibling `outbox/` write) still
     // lands. Distinct from a reply failure.
@@ -3020,6 +3212,7 @@ describe('mailReply — atomic consume-mark (mmnto-ai/totem#2396)', () => {
       mailReply(src, {
         from: 'totem-claude',
         repoRoot,
+        body: 'body',
         env: {},
         now: fixedClock,
         knownAgents: ['strategy-claude'],
@@ -3042,11 +3235,14 @@ describe('mailReply — atomic consume-mark (mmnto-ai/totem#2396)', () => {
 
   it('--no-mark (noMark) leaves the source unmarked (stage-only reply)', () => {
     const src = writeSource();
-    const repoRoot = mkDir(path.join(workspace, 'totem'));
+    // Toplevel + hosted seat (mmnto-ai/totem#2930): a bare fixture would walk
+    // up past the temp dir, and an unhosted one is refused.
+    const repoRoot = senderRepoRoot();
     const res = mailReply(src, {
       from: 'totem-claude',
       noMark: true,
       repoRoot,
+      body: 'body',
       env: {},
       now: fixedClock,
       knownAgents: ['strategy-claude'],
@@ -3067,10 +3263,11 @@ describe('mailReply — atomic consume-mark (mmnto-ai/totem#2396)', () => {
     // Reply target derives from source.from (strategy-claude, directed), but the
     // MARK follows the SOURCE's class — a broadcast source lands in _broadcast/.
     const src = writeSource('broadcast');
-    const repoRoot = selfRepoRoot(); // marker-bearing (CR @1480 resolver parity)
+    const repoRoot = senderRepoRoot(); // toplevel + hosted seat (mmnto-ai/totem#2930)
     const res = mailReply(src, {
       from: 'totem-claude',
       repoRoot,
+      body: 'body',
       env: {},
       now: fixedClock,
       knownAgents: ['strategy-claude'],
@@ -3184,7 +3381,10 @@ describe('mailSend — the filename emitter is colon-free / ADS-safe (mmnto-ai/t
       to: 'strategy-claude',
       subject: 'lane handoff',
       from: 'totem-claude',
-      repoRoot: mkDir(path.join(workspace, 'totem')),
+      body: 'body',
+      // Toplevel + hosted seat (mmnto-ai/totem#2930): the send resolves to the
+      // `.git` toplevel and refuses a repo that does not host the seat.
+      repoRoot: senderRepoRoot(),
       env: {},
       now: () => new Date('2026-07-18T05:10:23.456Z'),
       knownAgents: ['strategy-claude'],
@@ -3580,5 +3780,89 @@ describe('mailCommand — --as selector (mmnto-ai/totem#2204)', () => {
       code: 'CONFIG_INVALID',
       message: expect.stringMatching(/invalid --as/),
     });
+  });
+});
+
+// ─── Read path per item (mmnto-ai/totem#2919) ────────────
+// The human listing names WHERE to read each unread dispatch: a third line per
+// item, `read: <filePath>`, the same absolute path the --json item carries. A
+// consumer that saw only the basename listed the sender's outbox to find the
+// file and saw other seats' dispatches from the same round during a BLIND
+// window (lc-kimi, 2026-09-21). Both item arms render it; the clean-inbox arms
+// do not change. Adjacency is asserted separator-free (index arithmetic over
+// the rendered string) so the lock carries no escape sequence.
+
+describe('formatTextResult — each unread item names its read path (mmnto-ai/totem#2919)', () => {
+  const READ_PREFIX = '      read: ';
+
+  it('each directed item renders a read: line under its own subject line, equal to its own --json filePath', () => {
+    const nameA = '2026-09-21T0446Z-totem-claude-where-to-read.md';
+    const nameB = '2026-09-21T0445Z-totem-claude-earlier.md';
+    const outbox = writeOutbox('totem-strategy', 'strategy-claude', [
+      { name: nameA, to: 'totem-claude', subject: 'where to read' },
+      { name: nameB, to: 'totem-claude', subject: 'earlier' },
+    ]);
+    const result = poll({ env: SELF_CLAUDE });
+    // Two items, newest first (the sort suite locks the order), so the lock
+    // covers per-item INTERLEAVING — a renderer that pushed every basename and
+    // then every read path would fail here — not only one item's three lines.
+    expect(result.mail.map((m) => m.file)).toEqual([nameA, nameB]);
+
+    const rendered = formatTextResult(result);
+    let cursor = -1;
+    for (const m of result.mail) {
+      // The --json item is the source of the string; the text line must be the
+      // SAME string, not a re-derivation.
+      expect(m.filePath).toBe(path.join(outbox, m.file));
+      const itemLine = `  - ${m.file} (from strategy-claude @ totem-strategy, to: totem-claude)`;
+      const subjectLine = `      subject: ${m.subject}`;
+      const readLine = `${READ_PREFIX}${m.filePath}`;
+      const itemAt = rendered.indexOf(itemLine, cursor + 1);
+      expect(itemAt).toBeGreaterThan(cursor);
+      // Each line starts exactly one character (the line break) after the
+      // previous one ends: basename, subject, read path — in that order, and
+      // the next item's basename only after this item's read path.
+      expect(rendered.indexOf(subjectLine, itemAt)).toBe(itemAt + itemLine.length + 1);
+      const readAt = rendered.indexOf(readLine, itemAt);
+      expect(readAt).toBe(itemAt + itemLine.length + 1 + subjectLine.length + 1);
+      cursor = readAt + readLine.length;
+    }
+    // Exactly one read line per item, and no footer pointing at --json.
+    expect(rendered.split(READ_PREFIX)).toHaveLength(result.mail.length + 1);
+    expect(rendered).not.toContain('--json');
+  });
+
+  it('the identity-gated broadcast listing names the read path too, and the withheld item leaks on no line', () => {
+    const name = '2026-09-21T0447Z-broadcast-cut.md';
+    const outbox = writeOutbox('totem-strategy', 'strategy-claude', [
+      { name, to: 'broadcast', subject: 'cut' },
+      { name: '2026-09-21T0448Z-totem-claude-secret.md', to: 'totem-claude', subject: 'secret' },
+    ]);
+    // Env-less: the fixture repo resolves three seats via the map, so the poll
+    // gates — broadcasts served, the directed item withheld as a count.
+    const result = poll();
+    expect(result.seatGate).toEqual({ withheldDirected: 1 });
+    expect(result.mail.map((m) => m.file)).toEqual([name]);
+
+    const rendered = formatTextResult(result);
+    const itemLine = `  - ${name} (from strategy-claude @ totem-strategy, to: broadcast)`;
+    const subjectLine = '      subject: cut';
+    const readLine = `${READ_PREFIX}${path.join(outbox, name)}`;
+    const itemAt = rendered.indexOf(itemLine);
+    expect(itemAt).toBeGreaterThan(-1);
+    // Same three-line shape and order as the directed arm.
+    expect(rendered.indexOf(subjectLine)).toBe(itemAt + itemLine.length + 1);
+    expect(rendered.indexOf(readLine)).toBe(itemAt + itemLine.length + 1 + subjectLine.length + 1);
+    expect(rendered.split(READ_PREFIX)).toHaveLength(2);
+    // A broadcast is addressed to every seat, so its path is no more private
+    // than its basename; the WITHHELD directed dispatch must surface nowhere.
+    expect(rendered).not.toContain('secret');
+  });
+
+  it('the clean-inbox arm is unchanged: no read line, no footer', () => {
+    const rendered = formatTextResult(poll({ env: SELF_CLAUDE }));
+    expect(rendered).toContain('No unread mail addressed to totem-claude or broadcast.');
+    expect(rendered).not.toContain(READ_PREFIX);
+    expect(rendered).not.toContain('--json');
   });
 });

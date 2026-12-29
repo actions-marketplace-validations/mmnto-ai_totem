@@ -6,6 +6,7 @@
 [![License: Apache-2.0](https://img.shields.io/github/license/mmnto-ai/totem)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D24-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![pnpm](https://img.shields.io/badge/pnpm-managed-F69220?logo=pnpm&logoColor=white)](https://pnpm.io)
+[![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/mmnto-ai/totem?utm_source=oss&utm_medium=github&utm_campaign=mmnto-ai%2Ftotem&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)](https://coderabbit.ai)
 
 **Editor integrations:** [Claude Code](.claude/) · [Gemini CLI](.gemini/) · [GitHub Copilot](.github/copilot-instructions.md) · [JetBrains Junie](.junie/) · others in progress. See [`AGENTS.md`](AGENTS.md) for how integration works.
 
@@ -86,7 +87,7 @@ Want to watch the whole loop run on a committed fixture? [`examples/proof-kit/`]
 
 The loop above is the design. Here is where it stands today.
 
-**Enforcement is stable.** Compiled rules run on every diff: deterministic, offline, zero LLM.
+**Enforcement is stable.** Compiled rules run on every diff: deterministic, offline, zero LLM. The rules that can fail a push are few and named: <!-- docs BLOCKING_RULE_SET -->4 of 264 active rules block a push (4 ast-grep; 2 served from rule records, 2 legacy)<!-- /docs -->. Every other active rule is non-blocking: printed, and kept out of the exit code; `totem rule list --blocking` prints the set.
 
 **Lessons are live.** They bank, index, and surface to agents today. They advise; they do not yet compile.
 
@@ -166,6 +167,7 @@ No Node.js? The **Totem Lite** standalone binary runs `init`, `lint`, and `hooks
 - [**It Never Happens Again:**](docs/wiki/it-never-happens-again.md) How a PR mistake becomes a permanent project law: one lesson file, one command.
 - [**Governing AI Agents:**](docs/wiki/governing-ai-agents.md) How to use hooks and MCP tools to enforce project rules on Claude and Gemini from Turn 1.
 - [**It Stops Crying Wolf:**](docs/wiki/it-stops-crying-wolf.md) How override telemetry flags noisy rules for downgrade: proposed as a PR, merged by a human.
+- [**How Totem Gets Built:**](docs/wiki/how-totem-gets-built.md) The maintainer's account of building it with agents: what is a rule, what is a check, and what is not claimed.
 - [**Maturity:**](docs/wiki/maturity.md) What's shipped, partial, and still a goal: machine-derived rows with receipts, drift-gated in CI.
 - [**Proof Kit:**](examples/proof-kit/) A committed, re-runnable exhibit: one real mistake, the rule compiled from its lesson, and CI re-proving on every pull request that the mistake stays blocked, with zero LLM calls.
 

@@ -10,11 +10,11 @@ AI coding agents lose context between sessions and repeat architectural mistakes
 
 Totem provides the **sensors**. You wire the **actuators**.
 
-| What Totem Provides (Sensor)      | What You Wire (Actuator)     |
-| --------------------------------- | ---------------------------- |
-| `totem lint` — compiled rules     | Git pre-push hook            |
-| `search_knowledge` — vector index | SessionStart hook, MCP tools |
-| `totem review` — LLM analysis     | PreToolUse hook (optional)   |
+| What Totem Provides (Sensor)      | What You Wire (Actuator)                           |
+| --------------------------------- | -------------------------------------------------- |
+| `totem lint` — compiled rules     | Git pre-push hook                                  |
+| `search_knowledge` — vector index | SessionStart hook, MCP tools                       |
+| `totem review` — LLM analysis     | Strict pre-push block (the shield gate), on demand |
 
 Totem doesn't try to control the agent in real-time. It enforces a strict final output state — like a compiler, not a linter. The git hook runs `totem verify-manifest` and `totem lint` — stateless, deterministic, no LLM.
 
@@ -85,7 +85,7 @@ Benchmark, measured when the compiled set held 147 rules: `totem lint` ran all o
 | Execution time | **1.75s**                    |
 | LLM calls      | **0**                        |
 
-The rule set grows as lessons are compiled; as of 1.89.0 this repo carries 485 compiled rules, 394 of them non-archived.
+The rule set grows as lessons are compiled; this repo carries <!-- docs RULE_COUNT -->513<!-- /docs --> compiled rules, <!-- docs ACTIVE_RULE_COUNT -->264<!-- /docs --> of them active (`totem lint` skips rules whose status is archived, untested-against-codebase or pending-verification).
 
 This runs inside a `pre-push` git hook. The push is blocked until every violation is resolved; each finding reports the file, line, and fix guidance.
 

@@ -77,9 +77,345 @@ export function resolveHooksDir(gitRoot: string): string | null {
   return null;
 }
 
+/**
+ * The checkout's git dir and the repository's common dir, both absolute
+ * (mmnto-ai/totem#3122). Read from git's own answer (`rev-parse --git-dir
+ * --git-common-dir`, the same builtin idiom as the resolver above); the
+ * offline fallback follows a `gitdir:` pointer file and the `commondir` file
+ * at its target, and a plain `.git` directory is its own common dir. Null when
+ * neither read resolves.
+ */
+function resolveGitDirs(gitRoot: string): { gitDir: string; commonDir: string } | null {
+  const resolved = spawnSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], {
+    cwd: gitRoot,
+    encoding: 'utf-8',
+  });
+  if (resolved.status === 0 && resolved.stdout) {
+    const [gitDir, commonDir] = resolved.stdout.trim().split(/\r?\n/);
+    if (gitDir && commonDir) {
+      return {
+        gitDir: path.resolve(gitRoot, path.normalize(gitDir)),
+        commonDir: path.resolve(gitRoot, path.normalize(commonDir)),
+      };
+    }
+  }
+  // The offline walk reads existence, never catches: an unreadable file is a
+  // real failure and stays loud (Tenet 4), as in `resolveHooksDir` above.
+  const gitPath = path.join(gitRoot, '.git');
+  if (!fs.existsSync(gitPath)) return null;
+  if (fs.statSync(gitPath).isDirectory()) return { gitDir: gitPath, commonDir: gitPath };
+  const match = /^gitdir:\s*(.+)$/.exec(fs.readFileSync(gitPath, 'utf-8').trim());
+  if (!match) return null;
+  const gitDir = path.resolve(gitRoot, match[1]!.trim());
+  const commonDirFile = path.join(gitDir, 'commondir');
+  if (!fs.existsSync(commonDirFile)) return { gitDir, commonDir: gitDir };
+  const commonDir = fs.readFileSync(commonDirFile, 'utf-8').trim();
+  return { gitDir, commonDir: path.resolve(gitDir, commonDir) };
+}
+
+type GitDirs = { gitDir: string; commonDir: string };
+
+function isLinkedFromDirs(dirs: GitDirs): boolean {
+  return dirs.gitDir !== dirs.commonDir;
+}
+
+/**
+ * Whether `gitRoot` is a LINKED worktree: a checkout whose git dir differs from
+ * the repository's common dir, so the hooks dir {@link resolveHooksDir} returns
+ * is, unless `core.hooksPath` gives this worktree a directory no other worktree
+ * runs, the one EVERY worktree runs (mmnto-ai/totem#3122). A submodule has a pointer file but equal dirs and
+ * no `commondir`, so it reads false, as does a plain checkout.
+ */
+export function isLinkedWorktree(gitRoot: string): boolean {
+  const dirs = resolveGitDirs(gitRoot);
+  return dirs !== null && isLinkedFromDirs(dirs);
+}
+
+/**
+ * Whether a git config text sets the boolean `section.key` true, read the way git
+ * reads it: under `[section]` only, the last occurrence winning, a bare key or a
+ * value in any boolean spelling git accepts (`true`, `yes`, `on`, `1`,
+ * case-insensitive), a quoted value unquoted, a trailing `#` or `;` comment
+ * dropped. An `include` directive is not followed; the git reads above are the
+ * primary and this the fallback.
+ */
+function configBool(text: string, section: string, key: string): boolean {
+  const sectionLine = new RegExp(`^\\[${section}\\]`, 'i');
+  const keyLine = new RegExp(`^${key}\\s*(?:=\\s*(.*))?$`, 'i');
+  let inSection = false;
+  let bare = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('[')) {
+      inSection = sectionLine.test(line);
+      continue;
+    }
+    if (!inSection) continue;
+    const match = keyLine.exec(line);
+    if (!match) continue;
+    const rest = match[1];
+    const quoted = rest === undefined ? null : /^"([^"]*)"/.exec(rest);
+    const value =
+      rest === undefined ? 'true' : quoted ? quoted[1]! : rest.replace(/\s*[#;].*$/, '').trim();
+    bare = /^(?:true|yes|on|1)$/i.test(value);
+  }
+  return bare;
+}
+
+const configSaysBare = (text: string): boolean => configBool(text, 'core', 'bare');
+/** git reads `config.worktree` only when `config` turns this extension on. */
+const configEnablesWorktreeConfig = (text: string): boolean =>
+  configBool(text, 'extensions', 'worktreeConfig');
+
+function isBareFromDirs(dirs: GitDirs): boolean {
+  // git's own answer, asked IN the common dir: it reads core.bare wherever git
+  // keeps it — `config`, or the main worktree's `config.worktree` once
+  // extensions.worktreeConfig is on (`git sparse-checkout` turns it on and moves
+  // the flag there), where a read of `config` alone comes up empty. The read is
+  // about the COMMON dir, not this worktree, so it carries the env scrubbed of
+  // git's location variables: in a hook, `GIT_DIR` names the worktree and would
+  // make this answer "false" for a bare repository's worktree.
+  const asked = spawnSync('git', ['rev-parse', '--is-bare-repository'], {
+    cwd: dirs.commonDir,
+    encoding: 'utf-8',
+    env: envForAnotherWorktree(),
+  });
+  if (asked.status === 0 && asked.stdout) return asked.stdout.trim() === 'true';
+  // When that read fails: `config`, and `config.worktree` only when `config` turns
+  // the extension on, as git itself reads it (a stale flag there is otherwise inert).
+  const configPath = path.join(dirs.commonDir, 'config');
+  const config = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf-8') : '';
+  if (configSaysBare(config)) return true;
+  if (!configEnablesWorktreeConfig(config)) return false;
+  const worktreeConfigPath = path.join(dirs.commonDir, 'config.worktree');
+  return (
+    fs.existsSync(worktreeConfigPath) &&
+    configSaysBare(fs.readFileSync(worktreeConfigPath, 'utf-8'))
+  );
+}
+
+/**
+ * `target`'s real path, resolving its nearest existing ancestor and keeping the
+ * rest of the path verbatim, so a hooks dir that does not exist yet still compares
+ * by where it would be created and a link inside a worktree to the shared hooks
+ * dir compares by where it points.
+ */
+function realpathNearest(target: string): string {
+  const tail: string[] = [];
+  let probe = target;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) return target;
+    tail.unshift(path.basename(probe));
+    probe = parent;
+  }
+  return path.join(fs.realpathSync.native(probe), ...tail);
+}
+
+/**
+ * Git's repository-location variables. Git exports them into every hook it runs,
+ * so from a linked worktree a hook (the pre-push's `doctor --strict` reads this
+ * module's predicate) carries `GIT_DIR` naming THIS worktree, and a read meant to
+ * describe ANOTHER worktree would describe this one instead: the other worktree's
+ * `rev-parse` would answer with this worktree's hooks dir. A copy of core's
+ * `GIT_LOCATION_ENV_VARS` (mmnto-ai/totem#2801), kept here because this module
+ * keeps the core barrel off the CLI's cold start; the test beside this file holds
+ * the two scrubs equal. The reads about THIS worktree keep the inherited env,
+ * which names it correctly.
+ */
+const GIT_LOCATION_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CEILING_DIRECTORIES',
+] as const;
+
+/** `env` with {@link GIT_LOCATION_ENV_VARS} removed, for a read about another worktree. */
+export function envForAnotherWorktree(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const scrubbed: NodeJS.ProcessEnv = { ...env };
+  for (const name of GIT_LOCATION_ENV_VARS) delete scrubbed[name];
+  return scrubbed;
+}
+
+/**
+ * The worktree roots in a `git worktree list --porcelain` output, exact. With `-z`
+ * (git 2.36 and newer) every attribute ends in NUL, so a root ending in a space
+ * survives; the line form of an older git (Ubuntu 22.04 ships 2.34) ends attributes
+ * in a newline, so only the line ending is dropped, never a trailing space, and only
+ * a newline inside a path is lost. The bare, locked, prunable and HEAD attributes
+ * are not roots and are ignored. Exported for its own test.
+ */
+export function parseWorktreeRoots(stdout: string, separator: '\0' | '\n'): string[] {
+  const roots: string[] = [];
+  for (const raw of stdout.split(separator)) {
+    const attribute = separator === '\n' && raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!attribute.startsWith('worktree ')) continue;
+    const root = attribute.slice('worktree '.length);
+    if (root !== '') roots.push(root);
+  }
+  return roots;
+}
+
+/**
+ * The roots of the other worktrees of the repository `gitRoot` belongs to, as git
+ * lists them (`worktree list --porcelain -z`, the main worktree first; when this git
+ * does not know `-z`, the line form, which keeps a trailing space too). `gitRoot`
+ * itself is left out by real path; a bare entry has no root to run hooks from and
+ * carries no `worktree` line to begin with. `null` when git cannot list them for
+ * any reason but the missing flag: the caller treats a repository whose worktrees
+ * it cannot see as one it cannot clear for a write.
+ */
+function otherWorktreeRoots(gitRoot: string): string[] | null {
+  const list = (args: string[]) =>
+    spawnSync('git', ['worktree', 'list', '--porcelain', ...args], {
+      cwd: gitRoot,
+      encoding: 'utf-8',
+      env: envForAnotherWorktree(),
+    });
+  let listed = list(['-z']);
+  let separator: '\0' | '\n' = '\0';
+  // git 2.35 and older reject `-z` here with "unknown option" and the usage text,
+  // exit 129; that one failure means "ask the older way", every other one is real.
+  if (listed.status !== 0 && /unknown option/i.test(listed.stderr ?? '')) {
+    listed = list([]);
+    separator = '\n';
+  }
+  if (listed.status !== 0 || typeof listed.stdout !== 'string') return null;
+  const self = realpathNearest(gitRoot);
+  return parseWorktreeRoots(listed.stdout, separator).filter(
+    (root) => realpathNearest(root) !== self,
+  );
+}
+
+/**
+ * Whether another worktree of the repository runs the hooks directory `hooksDir`:
+ * git's own answer from each other worktree's root (`rev-parse --git-path hooks`,
+ * which honors that worktree's `core.hooksPath`, shared or per-worktree, relative
+ * or absolute), compared by real location. This is the one test that tells a
+ * shared hooks directory from a worktree's own without modelling how git resolves
+ * the value. A relative `core.hooksPath` in the shared config is per worktree in
+ * general and shared when sibling worktrees resolve it to one directory
+ * (`../hooks` beside `/repo/main` and `/repo/topic`); an absolute one is shared
+ * wherever it lies for as long as another worktree runs it (every worktree that
+ * does not override it in its own `config.worktree`); one set in this worktree's
+ * own `config.worktree` is its own unless it names a directory another worktree
+ * also runs; a link to a shared directory compares by where it points. A worktree
+ * git lists whose directory is missing (pruned, or a locked checkout on unmounted
+ * media) runs nothing and is skipped; one whose directory exists but which cannot
+ * say which hooks directory it runs (a broken `config.worktree` there) is returned
+ * as UNANSWERED, and the caller counts the directory as shared while it stands,
+ * since a broken sibling must never clear a write (Tenet 4). Each read carries the
+ * env scrubbed of git's location variables, so a hook context never makes the other
+ * worktree answer for this one.
+ */
+interface OtherWorktreesVerdict {
+  /** Another worktree resolves its hooks to `hooksDir`. */
+  runs: boolean;
+  /** Listed roots whose directory exists but which could not answer; never one whose directory is missing. */
+  unanswered: string[];
+  /** Whether git could list the worktrees at all; `false` is never cleared for a write. */
+  listed: boolean;
+}
+
+function otherWorktreesRunningHooksDir(gitRoot: string, hooksDir: string): OtherWorktreesVerdict {
+  const roots = otherWorktreeRoots(gitRoot);
+  if (roots === null) return { runs: false, unanswered: [], listed: false };
+  const target = realpathNearest(hooksDir);
+  const unanswered: string[] = [];
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    const asked = spawnSync('git', ['rev-parse', '--git-path', 'hooks'], {
+      cwd: root,
+      encoding: 'utf-8',
+      env: envForAnotherWorktree(),
+    });
+    if (asked.status !== 0 || !asked.stdout || !asked.stdout.trim()) {
+      unanswered.push(root);
+      continue;
+    }
+    if (realpathNearest(path.resolve(root, asked.stdout.trim())) === target) {
+      return { runs: true, unanswered, listed: true };
+    }
+  }
+  return { runs: false, unanswered, listed: true };
+}
+
+/**
+ * Whether the hooks dir `hooksDir` resolved for `gitRoot` is the main worktree's to
+ * write: `gitRoot` is a linked worktree of a non-bare repository and the dir is one
+ * every worktree runs (mmnto-ai/totem#3122). The one truth the installer's skip and
+ * the doctor row's remedy both read; the dirs resolve once. A shared hooks dir is
+ * the common one (by real location, so a link to it stays shared), or any directory
+ * another worktree of the repository resolves its hooks to, read from git in that
+ * worktree, or one no listed worktree could be cleared of running (a sibling whose
+ * directory exists but cannot answer, or a repository whose worktrees git cannot
+ * list), the conservative direction; the worktree's own hooks dir, which it may
+ * write, is one every other worktree was asked about and none runs. A bare
+ * repository has no main worktree to own anything.
+ */
+export interface SharedHooksJudgment {
+  /** The hooks dir is shared and the main worktree's to write. */
+  ownedByMainWorktree: boolean;
+  /**
+   * The sharing is CONFIRMED: the dir is the common one, or another worktree answered
+   * that it runs it. When true, `unanswered` and `listed` explain nothing about the
+   * verdict and a caller's explanation names the confirmed sharing, not the siblings
+   * that could not answer (the lane's slice read on the round-4 fold).
+   */
+  runs: boolean;
+  /** Other worktrees that exist but could not say which hooks dir they run; the dir counts as shared while they stand. */
+  unanswered: string[];
+  /** Whether git could list the worktrees; `false` counts as shared too. */
+  listed: boolean;
+}
+
+export function sharedHooksJudgment(gitRoot: string, hooksDir: string): SharedHooksJudgment {
+  const dirs = resolveGitDirs(gitRoot);
+  if (dirs === null || !isLinkedFromDirs(dirs) || isBareFromDirs(dirs)) {
+    return { ownedByMainWorktree: false, runs: false, unanswered: [], listed: true };
+  }
+  if (realpathNearest(hooksDir) === realpathNearest(path.join(dirs.commonDir, 'hooks'))) {
+    return { ownedByMainWorktree: true, runs: true, unanswered: [], listed: true };
+  }
+  const others = otherWorktreesRunningHooksDir(gitRoot, hooksDir);
+  return {
+    ownedByMainWorktree: others.runs || others.unanswered.length > 0 || !others.listed,
+    runs: others.runs,
+    unanswered: others.unanswered,
+    listed: others.listed,
+  };
+}
+
+export function sharedHooksOwnedByMainWorktree(gitRoot: string, hooksDir: string): boolean {
+  return sharedHooksJudgment(gitRoot, hooksDir).ownedByMainWorktree;
+}
+
+/**
+ * Whether the repository `gitRoot` belongs to is BARE: a `.git` with no main
+ * working tree, the layout of a developer who keeps one worktree per branch.
+ * Every checkout of such a repository is a linked worktree, and nothing else
+ * exists to own the shared hooks, so a linked worktree of a bare repository
+ * writes them (mmnto-ai/totem#3122). Read from git in the common dir, with the
+ * two config files as the fallback.
+ */
+export function commonRepositoryIsBare(gitRoot: string): boolean {
+  const dirs = resolveGitDirs(gitRoot);
+  return dirs !== null && isBareFromDirs(dirs);
+}
+
 /** Skip line shared by every caller that hits an unresolvable hooks directory. */
 const HOOKS_DIR_UNRESOLVED_MSG =
   '[Totem] .git is not a directory or a resolvable gitdir pointer — skipping git hook installation.';
+
+/**
+ * Skip line for a linked worktree: the shared hooks are the main worktree's to
+ * write; `--force` is the one way to write them from a worktree (mmnto-ai/totem#3122).
+ */
+const HOOKS_SHARED_WORKTREE_MSG =
+  '[Totem] This checkout is a linked worktree: git hooks are shared by every worktree of the repository and the main worktree owns them — skipping the write. Run `totem hook install` from the main worktree (a bare install there keeps attested extensions), or `--force` here to write them from this branch, which rewrites each shared hook whole, trailers included.';
 
 /**
  * Whether `err` (typically the TotemGitError thrown by `resolveGitRoot`) stems
@@ -139,19 +475,45 @@ export function getFallbackCommand(cwd: string): string {
   return 'totem';
 }
 
-/** @deprecated Use {@link getFallbackCommand} instead. Kept for backwards compatibility. */
-export function detectTotemPrefix(cwd: string): string {
-  if (fs.existsSync(path.join(cwd, 'pnpm-lock.yaml'))) return 'pnpm exec totem';
-  if (fs.existsSync(path.join(cwd, 'yarn.lock'))) return 'yarn totem';
-  if (fs.existsSync(path.join(cwd, 'bun.lockb')) || fs.existsSync(path.join(cwd, 'bun.lock')))
-    return 'bunx totem';
-  return 'npx totem';
-}
-
 // ─── Hook render options (mmnto-ai/totem#2692) ────────────────
 
 /** The `totemDir` every hook renders when the repo configures none. */
 export const DEFAULT_TOTEM_DIR = '.totem';
+
+/**
+ * Whether an AI-agent shell arms the strict tier on a standard-tier install
+ * (config `hooks.agentArming`, mmnto-ai/totem#3130). Rendered into the two
+ * enforcement hooks as `TOTEM_HOOK_AGENT_ARMING`.
+ */
+export type AgentArming = 'off' | 'strict';
+
+/** The arming every hook renders when the repo configures none: the pinned tier
+ *  governs every shell (the opt-in ruling on mmnto-ai/totem#3130). */
+export const DEFAULT_AGENT_ARMING: AgentArming = 'off';
+
+/**
+ * The env names that mark an AI-agent shell, in the order the hook tests them.
+ * Claude Code exports `CLAUDECODE=1` and `CLAUDE_CODE_ENTRYPOINT` into every tool
+ * shell (mmnto-ai/totem#2706); `CLAUDE_CODE_AGENT` and `CLAUDE_VERSION` stay for
+ * explicit exports; `CURSOR_TRACE_ID` is Cursor's; `TOTEM_SELF_AGENT` is the seat
+ * identity every cohort seat exports per shell (the mmnto-ai/totem#2629 scope
+ * ruling), which reaches the Kimi, Codex and Gemini CLI seats that export no
+ * vehicle variable of their own (four measurements on mmnto-ai/totem#3042);
+ * `ANTIGRAVITY_AGENT` is the one vehicle variable a seat reported from its own
+ * shell there (2026-10-10; that seat's attestation, not a measurement from
+ * another, and harmless to carry: an extra name only widens the arm in a
+ * repository that opted in). `GEMINI_API_KEY` is deliberately NOT a marker:
+ * human developers export it for the embedding provider.
+ */
+export const AGENT_SHELL_MARKERS: readonly string[] = [
+  'CLAUDECODE',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_AGENT',
+  'CLAUDE_VERSION',
+  'CURSOR_TRACE_ID',
+  'TOTEM_SELF_AGENT',
+  'ANTIGRAVITY_AGENT',
+];
 
 /**
  * Everything the four hook templates render FROM.
@@ -165,6 +527,11 @@ export const DEFAULT_TOTEM_DIR = '.totem';
 export interface HookRenderOptions {
   /** Enforcement tier the hook is generated at. */
   tier: 'strict' | 'standard';
+  /** Whether an agent shell arms the strict tier on a standard-tier hook
+   *  (config `hooks.agentArming`; absent ⇒ {@link DEFAULT_AGENT_ARMING}). Read
+   *  by the two enforcement hooks; the post-merge and post-checkout hooks carry
+   *  no tier and ignore it. */
+  agentArming: AgentArming;
   /** Repo-relative Totem directory the hook must name (config `totemDir`). */
   totemDir: string;
   /** Package-manager fallback invocation for the runtime resolve block. */
@@ -173,8 +540,11 @@ export interface HookRenderOptions {
 
 /** {@link HookRenderOptions} plus the config file they were derived from. */
 export interface ResolvedHookRenderOptions extends HookRenderOptions {
-  /** Set when `tier` was PINNED by an explicit flag or by `hooks.tier` in config,
-   *  rather than falling through to the `'standard'` default. Callers that rewrite
+  /** Set when `tier` was PINNED by an explicit flag or by a DECLARED `hooks.tier` in
+   *  config, rather than falling through to the `'standard'` default. A `hooks`
+   *  block that declares no tier pins nothing: the schema gives `tier` no default
+   *  (mmnto-ai/totem#3130), because a parsed-in default made every such block a pin
+   *  and a bare re-render then downgraded a `--strict` install. Callers that rewrite
    *  an EXISTING hook use this to tell "the repo asked for standard" apart from
    *  "nobody said" — only in the second case may the installed hook's own declared
    *  tier decide, which is what stops a bare install from silently downgrading a
@@ -338,6 +708,7 @@ export async function resolveHookRenderOptions(
   const defaults: ResolvedHookRenderOptions = {
     tier: flags?.tier ?? 'standard',
     ...(flags?.tier === undefined ? {} : { tierPinned: true as const }),
+    agentArming: DEFAULT_AGENT_ARMING,
     totemDir: DEFAULT_TOTEM_DIR,
     fallbackCmd,
   };
@@ -360,7 +731,7 @@ export async function resolveHookRenderOptions(
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     console.error(
-      `[Totem] Could not load ${configPath} (${reason.split('\n')[0]}) — the git hooks are rendered at the defaults (totemDir '${DEFAULT_TOTEM_DIR}'); the tier follows an explicit flag, else the tier each installed hook declares, else 'standard'; fix the config and re-run \`totem hook install --force\`.`,
+      `[Totem] Could not load ${configPath} (${reason.split('\n')[0]}) — the git hooks are rendered at the defaults (totemDir '${DEFAULT_TOTEM_DIR}', agent arming '${DEFAULT_AGENT_ARMING}'); the tier follows an explicit flag, else the tier each installed hook declares, else 'standard'; fix the config and re-run \`totem hook install --force\`.`,
     );
     return { ...defaults, configError: reason };
   }
@@ -368,6 +739,11 @@ export async function resolveHookRenderOptions(
   const totemDir = isGlobalConfigPath(configPath)
     ? DEFAULT_TOTEM_DIR
     : (config.totemDir ?? DEFAULT_TOTEM_DIR);
+  // Repo-local only, like `totemDir`: the arming is a property of the repository
+  // whose hooks run, never of the machine's global profile (mmnto-ai/totem#3130).
+  const agentArming: AgentArming = isGlobalConfigPath(configPath)
+    ? DEFAULT_AGENT_ARMING
+    : (config.hooks?.agentArming ?? DEFAULT_AGENT_ARMING);
   // The CLI-layer form of the refusal: a TotemError with a recovery hint (the
   // sync builders keep the plain-Error backstop, `assertRenderableTotemDir`).
   const problem = hookTotemDirProblem(totemDir);
@@ -383,6 +759,7 @@ export async function resolveHookRenderOptions(
   return {
     tier: pinned ?? 'standard',
     ...(pinned === undefined ? {} : { tierPinned: true as const }),
+    agentArming,
     totemDir,
     fallbackCmd,
     configPath,
@@ -832,11 +1209,36 @@ export async function installPostMergeHook(
 
 // ─── Agent detection snippet (POSIX-compliant) ─────────
 
+/**
+ * The agent-detection block: `is_agent=1` when the shell carries one of
+ * {@link AGENT_SHELL_MARKERS} AND the hook was rendered with
+ * `TOTEM_HOOK_AGENT_ARMING="strict"` (mmnto-ai/totem#3130). Before that ruling
+ * the markers alone armed the strict tier on every install, whatever tier the
+ * repository pinned, and the measured outcome in a consumer was declining the
+ * hooks altogether; now the pinned tier governs every shell unless the
+ * repository opts its agents in. Every downstream arm keeps its one test,
+ * `is_agent = 1 OR TOTEM_HOOK_TIER = strict`, so a `--strict` install still
+ * arms every shell with or without the key. The marker names are rendered from
+ * the one table so the hook, the tests and the reflex clause cannot drift
+ * apart. Claude Code exports `CLAUDECODE=1` and `CLAUDE_CODE_ENTRYPOINT` (`cli`
+ * on every measured seat; any non-empty value arms) into every tool shell
+ * (mmnto-ai/totem#2706: five seat-measurements found no live Claude Code
+ * session carrying `CLAUDE_CODE_AGENT` or `CLAUDE_VERSION`, the names the block
+ * tested before, so the arm was structurally inert until those two were added).
+ */
 function buildAgentDetectionBlock(): string {
-  return `# Agent detection — strict enforcement for AI agents
+  const test = AGENT_SHELL_MARKERS.map((name) => `[ -n "$${name}" ]`).join(' || ');
+  return `# Agent detection — an AI-agent shell arms the strict tier only when this hook
+# was rendered with hooks.agentArming = strict (mmnto-ai/totem#3130, mmnto-ai/totem#3042);
+# a human's shell and an unarmed repository follow TOTEM_HOOK_TIER. Markers:
+# CLAUDECODE / CLAUDE_CODE_ENTRYPOINT (Claude Code), CLAUDE_CODE_AGENT /
+# CLAUDE_VERSION (explicit exports), CURSOR_TRACE_ID (Cursor), TOTEM_SELF_AGENT
+# (any seat declaring itself per shell), ANTIGRAVITY_AGENT (Antigravity).
 is_agent=0
-if [ -n "$CLAUDE_CODE_AGENT" ] || [ -n "$CLAUDE_VERSION" ] || [ -n "$CURSOR_TRACE_ID" ]; then
-  is_agent=1
+if [ "$TOTEM_HOOK_AGENT_ARMING" = "strict" ]; then
+  if ${test}; then
+    is_agent=1
+  fi
 fi`;
 }
 
@@ -844,9 +1246,11 @@ fi`;
 
 export function buildPreCommitHook(options: {
   tier: 'strict' | 'standard';
+  agentArming: AgentArming;
   totemDir: string;
 }): string {
   const effectiveTier = options.tier;
+  const agentArming = options.agentArming;
   const totemDir = options.totemDir;
   assertRenderableTotemDir(totemDir);
   // The run store the strict arm reads, rendered from the CONFIGURED totemDir so
@@ -1243,6 +1647,7 @@ fi`;
 # ${TOTEM_PRECOMMIT_MARKER} — block direct commits to protected branches.
 # Override with: git commit --no-verify
 TOTEM_HOOK_TIER="${effectiveTier}"
+TOTEM_HOOK_AGENT_ARMING="${agentArming}"
 
 ${buildAgentDetectionBlock()}
 
@@ -1261,9 +1666,10 @@ ${strictBlock}
 export function buildPrePushHook(options: {
   fallbackCmd: string;
   tier: 'strict' | 'standard';
+  agentArming: AgentArming;
   totemDir: string;
 }): string {
-  const { fallbackCmd, totemDir } = options;
+  const { fallbackCmd, totemDir, agentArming } = options;
   const effectiveTier = options.tier;
   assertRenderableTotemDir(totemDir);
   // The review-leg floor (mmnto-ai/totem#2698; doctrine `model-tiering.md`
@@ -1358,13 +1764,21 @@ export function buildPrePushHook(options: {
     # Gate-mapped review invocation (mmnto-ai/totem#2473): --gate IS the
     # wiring's declared disposition→exit mapping — not-applicable admissions
     # and completed rounds pass (findings are report-only in hook context),
-    # hard failures and unknown dispositions block. Probe --help for flag
-    # support (the --scope-to-diff defensive-degrade precedent); an older CLI
-    # falls back to the bare sensor form with a visible compat line.
+    # hard failures and unknown dispositions block. --branch makes the gate
+    # read the checked-out HEAD's branch-vs-base range (mmnto-ai/totem#3048):
+    # the diff it grades is that diff regardless of working-tree state (the
+    # stdin ref list is mmnto-ai/totem#2793), and the admission
+    # record names that scope (source and base); the full-file context an
+    # admitted review reads still comes from the checkout. It rides the --gate
+    # probe — every CLI that answers it has carried --branch since 1.53.9 —
+    # while the compat form stays bare, since a CLI without --gate may predate
+    # --branch too. Probe --help for flag support (the --scope-to-diff
+    # defensive-degrade precedent); an older CLI falls back to the bare sensor
+    # form with a visible compat line.
     if $TOTEM_CMD review --help 2>/dev/null | grep -q -- '--gate'; then
-      $TOTEM_CMD review --gate || exit 1
+      $TOTEM_CMD review --gate --branch || exit 1
     else
-      echo "[totem] Hook running review in compat mode (CLI without --gate); 'npm i -g @mmnto/cli@latest' enables the declared gate mapping." >&2
+      echo "[totem] Hook running review in compat mode (CLI without --gate): the declared gate mapping and the branch-vs-base scope are both off, so this run reads uncommitted edits first and the checked-out HEAD's branch diff only on a clean tree; 'npm i -g @mmnto/cli@latest' enables both." >&2
       $TOTEM_CMD review || exit 1
     fi
   fi`;
@@ -1372,6 +1786,7 @@ export function buildPrePushHook(options: {
   return `#!/bin/sh
 # ${TOTEM_PREPUSH_MARKER} — stateless enforcement.
 TOTEM_HOOK_TIER="${effectiveTier}"
+TOTEM_HOOK_AGENT_ARMING="${agentArming}"
 
 ${buildAgentDetectionBlock()}
 
@@ -1386,10 +1801,26 @@ if [ -n "$TOTEM_CMD" ]; then
     fi
   fi
 
-  # Run deterministic lint
+  # Run deterministic lint over the checked-out HEAD's branch-vs-base range
+  # (mmnto-ai/totem#3048; the stdin ref list is mmnto-ai/totem#2793). The bare
+  # verb reads uncommitted edits first and falls to branch-vs-base only on a
+  # clean tree, so a dirty checkout had this gate lint edits that were not being
+  # pushed and skip the commits that were. --branch forces the branch-vs-base
+  # scope (origin/<base>...HEAD, else the local base) regardless of working-tree
+  # state, and its AST and file-scoped checks read HEAD's bytes, not the disk's;
+  # the range is HEAD's, not the stdin ref list (mmnto-ai/totem#2793). Probe
+  # --help for the flag (the --gate / --scope-to-diff precedent); a CLI without
+  # it runs the bare form behind a visible line naming what it reads.
   if [ -f "${totemDir}/compiled-rules.json" ]; then
-    if ! $TOTEM_CMD lint; then
-      exit 1
+    if $TOTEM_CMD lint --help 2>/dev/null | grep -q -- '--branch'; then
+      if ! $TOTEM_CMD lint --branch; then
+        exit 1
+      fi
+    else
+      echo "[totem] Hook running lint in compat mode (CLI without --branch): this run reads uncommitted edits first and the checked-out HEAD's branch diff only on a clean tree; 'npm i -g @mmnto/cli@latest' makes it read that branch diff on every push." >&2
+      if ! $TOTEM_CMD lint; then
+        exit 1
+      fi
     fi
   fi
 
@@ -2047,6 +2478,34 @@ export async function installHooksNonInteractive(
     // the #2410 declared-skip class: report and exit 0, never mkdir '.git/hooks'
     // blind (the mmnto-ai/totem#2418 ENOTDIR crash).
     console.error(HOOKS_DIR_UNRESOLVED_MSG);
+    return null;
+  }
+
+  // A linked worktree resolves the SHARED hooks dir: writing it from here installs
+  // this branch's templates for every worktree of the repository and silently
+  // reverts a newer main worktree's hooks (mmnto-ai/totem#3122). The main worktree
+  // owns them; `--force` is the one way to write from a worktree. Two shapes write
+  // anyway: a hooks dir no other worktree of the repository runs (read from git in
+  // each, so a relative or per-worktree `core.hooksPath` is this worktree's own
+  // only while no other worktree resolves to the same directory), and a BARE
+  // repository, which has no main worktree to own them. The dirs resolve once for both checks. The
+  // session hooks the caller regenerates after this are per-checkout and unaffected.
+  const judgment = force ? null : sharedHooksJudgment(gitRoot, hooksDir);
+  if (judgment !== null && judgment.ownedByMainWorktree) {
+    console.error(HOOKS_SHARED_WORKTREE_MSG);
+    // The conservative arms say why no write was cleared, naming what stood in the
+    // way; when the sharing is confirmed, the standard line above is the whole reason.
+    if (judgment.runs) {
+      // confirmed: nothing to add
+    } else if (!judgment.listed) {
+      console.error(
+        '[Totem] git could not list the worktrees of this repository, so no worktree could be cleared of running this hooks directory; it is left alone. Run `git worktree list` here to see why, or `--force`.',
+      );
+    } else if (judgment.unanswered.length > 0) {
+      console.error(
+        `[Totem] ${judgment.unanswered.length} worktree(s) git lists could not say which hooks directory they run (${judgment.unanswered.join(', ')}), so this one counts as shared and is left alone. Fix or prune them, or \`--force\`.`,
+      );
+    }
     return null;
   }
 

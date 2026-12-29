@@ -203,7 +203,7 @@ export async function verifyManifestCommand(opts?: VerifyManifestOptions): Promi
       throw new TotemError(
         'COMPILE_FAILED',
         'Compile manifest verification failed.',
-        'Run "totem compile" to regenerate the manifest.',
+        'Run "totem lesson compile" to regenerate the manifest. If compiled-rules.json holds record-managed rows, run "totem rule serve" instead: the compile refuses a record-managed file (mmnto-ai/totem#3036).',
       );
     }
   }
@@ -224,7 +224,7 @@ export async function verifyManifestCommand(opts?: VerifyManifestOptions): Promi
   // but the fail-loud gate only fires inside the monorepo. Detected via
   // existence of the template source at its monorepo-relative path. Walk up
   // from cwd so the check survives running from a sub-directory of the
-  // monorepo (e.g., `cd packages/cli && pnpm totem verify-manifest`).
+  // monorepo (e.g., `cd packages/cli && pnpm exec totem verify-manifest`).
   const inMonorepo = findMonorepoTemplate(cwd, path, fs) !== undefined;
   if (manifest.compile_worker_fingerprint !== undefined && inMonorepo) {
     // Resolve the base branch dynamically — repos can use main, master, or

@@ -37,7 +37,15 @@
  * `import type` is erased at build and stays static.
  */
 
-import type { LegCoverageQuery, LegDeposit, LegFindingCounts, LegGitAdapter } from '@mmnto/totem';
+import type {
+  LegCoverageQuery,
+  LegDeposit,
+  LegDepositBareRef,
+  LegDepositRank,
+  LegFindingCounts,
+  LegGitAdapter,
+  TotemConfig,
+} from '@mmnto/totem';
 
 /** Log tag for this command pair's human output (`log.*` writes to stderr). */
 const TAG = 'Legs';
@@ -66,9 +74,10 @@ const MAX_DISCLOSED_CHANGED_FILES = 12;
  * `-z` is load-bearing, not a style choice (mmnto-ai/totem#2698 fold 4). Under
  * git's default `core.quotePath=true`, `--name-only` C-QUOTES any path with a
  * non-ASCII byte, a quote or a backslash — `docs/caf\303\251.md` — while the
- * owed set comes from `extractChangedFiles`, which is unquoted. The two sets
- * then never intersect for such a path, and a covering ancestor is rejected
- * with the false reason "predates every owed change". `-z` emits raw
+ * owed set comes from `extractChangedFiles`, which strips the quotes (and,
+ * since mmnto-ai/totem#3048, decodes the escapes to the real name). The two
+ * sets then never intersect for such a path, and a covering ancestor is
+ * rejected with the false reason "predates every owed change". `-z` emits raw
  * NUL-separated names and never quotes, so both sides speak one spelling.
  *
  * One helper, taking the runner: the gate shells out through `safeExec` and the
@@ -146,6 +155,118 @@ async function loadSanitizer(): Promise<void> {
   sanitizeForTerminalSync = sanitizeForTerminal;
 }
 
+/** How many offending LINES (and how many not-located references) the refusal names before collapsing the rest. */
+const MAX_DISCLOSED_BARE_REF_LINES = 10;
+
+/**
+ * One bare reference, located. `line` is the 1-based line of the JSON string
+ * token that carries it, or undefined when the locator cannot decide — and the
+ * refusal then says "not located" rather than guess.
+ */
+interface BareRefHit {
+  line: number | undefined;
+  ref: string;
+}
+
+/**
+ * Locate core's decoded hits (mmnto-ai/totem#3023) in the file's text — a
+ * best-effort locator; the decoded string stays the authority and the text
+ * supplies only a line. Each carrying string is found by its CANONICAL JSON
+ * encoding at a token boundary (a structural character before and after, so a
+ * token inside a longer string token is never taken), the first occurrence not
+ * already claimed by an earlier carrier, so a repeated string lands on its own
+ * line and the walk order does not matter. What it does not decide, it says so:
+ * a carrying string whose file encoding is not canonical (any JSON escape in
+ * it) has no token to find and is reported as not located. Lines are counted
+ * by LF, so a bare-CR file reads as one line. The one limit disclosed rather
+ * than cured: in a file with a DUPLICATED key (a malformed file), a string the
+ * parse discarded can be named in place of a live string with the same content,
+ * for any path — the named line holds the text but not the value that landed.
+ */
+function locateBareRefs(hits: readonly LegDepositBareRef[], text: string): BareRefHit[] {
+  // The line breaks are indexed once; a line number is then a binary search
+  // (Greptile on mmnto-ai/totem#3025: no rescan from the start per string).
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
+  const lineAt = (index: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= index) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const BEFORE = new Set([':', ',', '[', '{']);
+  const AFTER = new Set([':', ',', ']', '}']);
+  const atTokenBoundary = (at: number, length: number): boolean => {
+    let i = at - 1;
+    while (i >= 0 && /\s/.test(text[i]!)) i--;
+    let j = at + length;
+    while (j < text.length && /\s/.test(text[j]!)) j++;
+    return (i < 0 || BEFORE.has(text[i]!)) && (j >= text.length || AFTER.has(text[j]!));
+  };
+  // Each distinct token searches forward from where its last claim ended, which
+  // is the same "first unclaimed occurrence" as before (two different tokens can
+  // never start at one index) at one pass per token rather than one per claim.
+  const nextFrom = new Map<string, number>();
+  const located = new Map<string, number | undefined>();
+  const locate = (path: string, carrier: string): number | undefined => {
+    if (located.has(path)) return located.get(path);
+    const token = JSON.stringify(carrier);
+    let line: number | undefined;
+    for (let from = nextFrom.get(token) ?? 0; ; ) {
+      const at = text.indexOf(token, from);
+      if (at === -1) break;
+      if (atTokenBoundary(at, token.length)) {
+        nextFrom.set(token, at + 1);
+        line = lineAt(at);
+        break;
+      }
+      from = at + 1;
+    }
+    located.set(path, line);
+    return line;
+  };
+  return hits.map((hit) => ({ line: locate(hit.path, hit.carrier), ref: hit.ref }));
+}
+
+/**
+ * The refusal's rows: one per offending file line carrying the first ten
+ * references on it then a count of the rest, sorted, the first ten lines then a
+ * count of the rest; then, outside that cap, one row naming the references the
+ * locator could not place (the first ten, then a count). Every echoed fragment
+ * is a match (`#` plus digits), never the line's text, and no row can run long.
+ */
+function renderBareRefs(hits: BareRefHit[]): string[] {
+  const byLine = new Map<number, string[]>();
+  const unlocated: string[] = [];
+  for (const hit of hits) {
+    if (hit.line === undefined) unlocated.push(hit.ref);
+    else byLine.set(hit.line, [...(byLine.get(hit.line) ?? []), hit.ref]);
+  }
+  const capped = (refs: string[]): string => {
+    const named = refs.slice(0, MAX_DISCLOSED_BARE_REF_LINES).map(echoSafe);
+    const more = refs.length - named.length;
+    return `${named.join(', ')}${more > 0 ? `, +${more} more` : ''}`;
+  };
+  const lineRows = [...byLine.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([line, refs]) => `  line ${line}: ${capped(refs)}`);
+  const shown = lineRows.slice(0, MAX_DISCLOSED_BARE_REF_LINES);
+  const moreLines = lineRows.length - shown.length;
+  if (moreLines > 0) shown.push(`  +${moreLines} more line(s)`);
+  if (unlocated.length > 0) {
+    const named = unlocated.slice(0, MAX_DISCLOSED_BARE_REF_LINES).map(echoSafe);
+    const more = unlocated.length - named.length;
+    shown.push(
+      `  not located in the file's text (the carrying string holds a JSON escape): ${named.join(', ')}${more > 0 ? `, +${more} more` : ''}`,
+    );
+  }
+  return shown;
+}
+
 // ─── `totem legs deposit` ───────────────────────────────────────────────────
 
 export interface LegsDepositOptions {
@@ -159,9 +280,9 @@ export interface LegsDepositOptions {
   readAt?: string;
 }
 
-/** Render the four counts the way both verbs spell them. */
+/** Render the five counts the way both verbs spell them. */
 function renderCounts(counts: LegFindingCounts): string {
-  return `blocking=${counts.blocking} material=${counts.material} minor=${counts.minor} folded=${counts.folded}`;
+  return `blocking=${counts.blocking} material=${counts.material} minor=${counts.minor} question=${counts.question} folded=${counts.folded}`;
 }
 
 /**
@@ -221,8 +342,14 @@ async function resolveCommitSha(cwd: string, ref: string): Promise<string> {
 export async function legsDepositCommand(options: LegsDepositOptions): Promise<void> {
   const fs = await import('node:fs');
   const path = await import('node:path');
-  const { LEG_DEPOSIT_SCHEMA_VERSION, countLegFindings, saveLegDeposit, TotemError } =
-    await import('@mmnto/totem');
+  const {
+    LEG_DEPOSIT_KNOWN_MAJOR,
+    LEG_DEPOSIT_SCHEMA_VERSION,
+    countLegFindings,
+    findBareRefsInLegDeposit,
+    saveLegDeposit,
+    TotemError,
+  } = await import('@mmnto/totem');
   const { log } = await import('../ui.js');
   const { loadConfig, loadEnv, resolveConfigPath } = await import('../utils.js');
   await loadSanitizer();
@@ -236,9 +363,20 @@ export async function legsDepositCommand(options: LegsDepositOptions): Promise<v
   const diffSha = await resolveCommitSha(cwd, options.sha ?? 'HEAD');
 
   const fromPath = path.resolve(cwd, options.from);
+  let text: string;
+  try {
+    text = fs.readFileSync(fromPath, 'utf-8');
+  } catch (err) {
+    throw new TotemError(
+      'PARSE_FAILED',
+      `Could not read the leg's findings at ${echoSafe(options.from)}.`,
+      'Pass --from <file> pointing at the leg deposit JSON the review leg returned.',
+      err,
+    );
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(fs.readFileSync(fromPath, 'utf-8'));
+    raw = JSON.parse(text);
   } catch (err) {
     throw new TotemError(
       'PARSE_FAILED',
@@ -252,6 +390,19 @@ export async function legsDepositCommand(options: LegsDepositOptions): Promise<v
       'PARSE_FAILED',
       `The leg's findings at ${echoSafe(options.from)} are not a JSON object.`,
       'The file must be a deposit object: { findings, folded, verdict, ... }.',
+    );
+  }
+  // A bare reference is refused on the DECODED strings (core's walk, the same
+  // check the library writer makes as its backstop), before any write: a
+  // deposit is a record and is not amended once written (mmnto-ai/totem#3023),
+  // so the cure is in the findings file, never the store. The verb adds the
+  // file lines the backstop cannot know.
+  const bareRefs = locateBareRefs(findBareRefsInLegDeposit(raw), text);
+  if (bareRefs.length > 0) {
+    throw new TotemError(
+      'LEG_DEPOSIT_BARE_REF',
+      `The findings file at ${echoSafe(options.from)} carries ${bareRefs.length} bare reference(s):\n${renderBareRefs(bareRefs).join('\n')}`,
+      'Qualify each as <owner>/<repo>#NNN in the findings file and re-run; a deposit is a record and is not amended after the write (mmnto-ai/totem#3023).',
     );
   }
   const fields = raw as Record<string, unknown>;
@@ -277,10 +428,29 @@ export async function legsDepositCommand(options: LegsDepositOptions): Promise<v
     );
   }
 
-  const schemaVersion =
-    typeof fields['schemaVersion'] === 'string'
-      ? (fields['schemaVersion'] as string)
-      : LEG_DEPOSIT_SCHEMA_VERSION;
+  // The WRITER's version, always — after the file's OWN label is checked. A
+  // findings file copied from an older deposit carries that deposit's label,
+  // and the label must say what vocabulary the file may use (a 1.0 reader
+  // refuses a QUESTION; mmnto-ai/totem#2944), so a declared 1.x is relabeled
+  // with the writer's. A declared version of another major, or one that is
+  // not a version at all, is REFUSED with both named: relabeling it would
+  // accept a file this writer does not understand under an inaccurate label
+  // (greptile on mmnto-ai/totem#2964).
+  const declaredVersion = fields['schemaVersion'];
+  if (declaredVersion !== undefined) {
+    const declaredMajor =
+      typeof declaredVersion === 'string' && /^\d+\.\d+\.\d+$/.test(declaredVersion)
+        ? Number.parseInt(declaredVersion.split('.')[0]!, 10)
+        : undefined;
+    if (declaredMajor !== LEG_DEPOSIT_KNOWN_MAJOR) {
+      throw new TotemError(
+        'PARSE_FAILED',
+        `The findings file declares schemaVersion ${echoSafe(String(declaredVersion))}; this writer understands major ${LEG_DEPOSIT_KNOWN_MAJOR}.x and writes ${LEG_DEPOSIT_SCHEMA_VERSION}.`,
+        'Deposit with the @mmnto/cli that wrote the file, or remove schemaVersion from the file so the writer stamps its own.',
+      );
+    }
+  }
+  const schemaVersion = LEG_DEPOSIT_SCHEMA_VERSION;
 
   // Assembled as `unknown` and handed to the validate-on-write path: the
   // schema is the ONE validation boundary, so a malformed findings array
@@ -441,6 +611,15 @@ export interface LegsGateOutcome {
   stdout: string[];
   /** stderr lines (the corrupt-deposit sensor rows). */
   stderr: string[];
+  /**
+   * The deposit that answers for HEAD — present iff the gate derived the
+   * evidence state. The structured form of the `legs evidence:` line, for a
+   * caller that must read the verdict rather than parse text
+   * (mmnto-ai/totem#2525). `covered` / `owed` are absent iff the winner
+   * carries no coverage, which the gate's own query rules out on the owed
+   * path but core's shared type does not prove.
+   */
+  evidence?: { diffSha: string; rank: LegDepositRank; covered?: number; owed?: number };
 }
 
 /**
@@ -581,7 +760,7 @@ export async function runLegsGate(
         ? ''
         : ` · covers ${winner.coverage.covered}/${winner.coverage.owed} owed paths`;
     const stdout = [
-      `[Totem] legs evidence: ${relative(winner.path)} (read ${safe(winner.deposit.readAt)}, ${age}) · head ${head8} · ${reach}${covers} · blocking=${counts.blocking} material=${counts.material} folded=${counts.folded}`,
+      `[Totem] legs evidence: ${relative(winner.path)} (read ${safe(winner.deposit.readAt)}, ${age}) · head ${head8} · ${reach}${covers} · ${renderCounts(counts)}`,
     ];
     const superseded = resolution?.superseded ?? [];
     if (superseded.length > 0) {
@@ -597,7 +776,19 @@ export async function runLegsGate(
         `[Totem] legs: ${superseded.length} superseded candidate(s) for this head: ${named}`,
       );
     }
-    return finish(0, stdout, stderr);
+    // The structured verdict rides beside the lines, never in place of them:
+    // `stdout`, `stderr`, `derived` and `status` are what `finish` composes for
+    // every state, so the evidence arm prints byte for byte what it did before.
+    return {
+      ...finish(0, stdout, stderr),
+      evidence: {
+        diffSha: winner.diffSha,
+        rank: winner.rank,
+        ...(winner.coverage === undefined
+          ? {}
+          : { covered: winner.coverage.covered, owed: winner.coverage.owed }),
+      },
+    };
   }
 
   // Owed, and nothing answers for this head. The basis is what makes the block
@@ -697,10 +888,11 @@ export async function resolveUnfilteredBranchScope(
   // `getDiffForReview` still resolves the BASE (its origin-preference logic is
   // the one this gate must agree with) and still rules on the empty-diff case,
   // but its narration is ALWAYS suppressed: its `Changed files` line is built
-  // from `extractChangedFiles`, which spells a non-ASCII path the C-quoted way,
-  // and this module prints the RAW list below. Letting both speak printed the
-  // same line twice, in two different spellings (caught on this branch's own
-  // gate run, mmnto-ai/totem#2698 fold 5).
+  // from `extractChangedFiles`, which until mmnto-ai/totem#3048 spelled a
+  // non-ASCII path the C-quoted way (it decodes now), and this module prints the
+  // RAW list below. Letting both speak printed the same line twice, once in two
+  // different spellings (caught on this branch's own gate run,
+  // mmnto-ai/totem#2698 fold 5); one list, printed once, stays the rule.
   const result = await getDiffForReview(
     { branch: true, suppressScopeNarration: true },
     { ignorePatterns: [], shieldIgnorePatterns: [] },
@@ -825,24 +1017,44 @@ export async function deriveLegsCoverageForHead(
  * checkout without capturing a process exit: a test resolves these deps in a
  * fixture repo and asserts what `changedFiles()` actually returns.
  *
- * It takes no options: since `--head` was removed (mmnto-ai/totem#2698 fold 2)
+ * It takes no flags: since `--head` was removed (mmnto-ai/totem#2698 fold 2)
  * nothing about the seam varies with a flag — `--advisory` is applied to the
- * STATUS, after the derivation, and never to what is derived.
+ * STATUS, after the derivation, and never to what is derived. The one optional
+ * input is for a caller that has ALREADY loaded the config — the shield's
+ * `hooks.shield.enforce` knob (mmnto-ai/totem#2525) — so it reuses this real
+ * seam without a second load and, when asked, without the `[Legs]` scope lines
+ * in the middle of its own run. With no argument the seam is built exactly as
+ * `totem legs gate` has always built it.
  */
-export async function buildLegsGateDeps(): Promise<LegsGateDeps> {
+export async function buildLegsGateDeps(preloaded?: {
+  cwd: string;
+  configRoot: string;
+  config: TotemConfig;
+  suppressScopeNarration?: boolean;
+}): Promise<LegsGateDeps> {
   const path = await import('node:path');
   const { safeExec, TotemError } = await import('@mmnto/totem');
   // The branch scope (and its `Diff source:` disclosure) now lives in the
   // shared `resolveUnfilteredBranchScope`, which the covariate calls too.
   const { isAncestor } = await import('../git.js');
-  const { loadConfig, loadEnv, resolveConfigPath } = await import('../utils.js');
   await loadSanitizer();
 
-  const cwd = process.cwd();
-  const configPath = resolveConfigPath(cwd);
-  loadEnv(cwd);
-  const config = await loadConfig(configPath);
-  const root = path.dirname(configPath);
+  let cwd: string;
+  let config: TotemConfig;
+  let root: string;
+  if (preloaded === undefined) {
+    const { loadConfig, loadEnv, resolveConfigPath } = await import('../utils.js');
+    cwd = process.cwd();
+    const configPath = resolveConfigPath(cwd);
+    loadEnv(cwd);
+    config = await loadConfig(configPath);
+    root = path.dirname(configPath);
+  } else {
+    cwd = preloaded.cwd;
+    config = preloaded.config;
+    root = preloaded.configRoot;
+  }
+  const suppressScopeNarration = preloaded?.suppressScopeNarration === true;
 
   const git: LegGitAdapter = {
     isCommit(sha) {
@@ -892,6 +1104,7 @@ export async function buildLegsGateDeps(): Promise<LegsGateDeps> {
     changedFiles: () =>
       resolveUnfilteredBranchScope(cwd, {
         run: (args) => safeExec('git', [...args], { cwd }),
+        ...(suppressScopeNarration ? { suppressScopeNarration: true } : {}),
       }),
   };
   return deps;

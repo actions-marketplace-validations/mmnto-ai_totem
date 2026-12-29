@@ -1,19 +1,34 @@
 ---
 name: review-reply
-description: Unified PR review triage — fetch, normalize, and batch-action bot comments
+description: Unified PR review triage — fetch, normalize, and batch-action bot comments; and the completion recipe that ends a bus audit
 ---
 
 <!-- totem:skill-start -->
 
 Triage PR review comments from all bots for PR $ARGUMENTS.
 
+## Before Phase 1: confirm each invoked bot's review is on the head
+
+A review trigger is the operator's to post, and what a bot does with it is not ours to control — so before triaging, confirm every invoked bot's review against the review object for THIS head sha, or the bot's summary comment for that sha, never a green commit status on the head: CodeRabbit's status settles green on every push head whether or not it reviewed that head (`Review completed` on the sha it reviewed, `Review skipped` on every push head it did not), and a PENDING status means still reviewing; Greptile's green `Greptile Review` check run does mark the sha it reviewed; GCA posted neither a status nor a check run on any GCA-reviewed sha measured so far. The reads, in order — the head sha; every review with the sha it was submitted against; the sha each Greptile summary comment names as its `Last reviewed commit`; the sha each CodeRabbit summary comment names as covered in its `final_review_risk_coverage` marker — so both halves compare a printed sha against a printed head, never an improvised one:
+
+```bash
+gh pr view $ARGUMENTS --json headRefOid --jq .headRefOid
+gh api --paginate "repos/{owner}/{repo}/pulls/$ARGUMENTS/reviews" --jq '.[] | [.user.login, .commit_id, .state, .submitted_at] | join(" ")'
+gh api --paginate "repos/{owner}/{repo}/issues/$ARGUMENTS/comments" --jq '.[] | select(.user.login == "greptile-apps[bot]") | .body | capture("Last reviewed commit:.*?/commit/(?<sha>[0-9a-f]{40})") | .sha'
+gh api --paginate "repos/{owner}/{repo}/issues/$ARGUMENTS/comments" --jq '.[] | select(.user.login == "coderabbitai[bot]") | .body | capture("coveredCommitId.:.(?<sha>[0-9a-f]{40})") | .sha'
+```
+
+A summary-comment verdict is read from the PR's issue comments and matched to the head by the `Last reviewed commit` sha its own body names — never by the comment's timestamp, which an in-place re-review does not advance. A chat reply or silence with no review to confirm is not a pass under the cadence of one external pass per chosen bot, so the pass is a standalone re-trigger, posted by the operator on the same terms — that bot's first pass, not a re-invoke, which the cadence reserves for risky rework with the reason recorded in the round comment. Before merging on the other reviewers, either wait one acknowledgement window (about 12 minutes from the trigger) or merge and record the late acknowledgement as one line on the PR thread naming the bot and the time it acknowledged.
+
 ## Phase 1: Fetch & Categorize (Deterministic)
 
 Run the triage command to fetch, normalize, deduplicate, and categorize all bot comments:
 
 ```bash
-pnpm totem triage-pr $ARGUMENTS
+pnpm exec totem triage-pr $ARGUMENTS
 ```
+
+`pnpm exec` is the documented explicit form: it puts `node_modules/.bin` first on the path and runs the `totem` bin from there. A bare `pnpm totem …` reaches the same bin only as a fallback — pnpm tries a builtin command first, then a declared `totem` script, and hands the name to `pnpm exec` only when it finds neither — so the explicit form is the one to run; a Windows consumer once saw a `cmd` banner instead of the triage on the bare form (mmnto-ai/totem#2903, one occurrence, not reproduced since). From an installed `@mmnto/cli`, `node node_modules/@mmnto/cli/dist/index.js triage-pr $ARGUMENTS` is the same triage with no resolver in between; in a checkout whose workspace build is the intended binary, `node packages/cli/dist/index.js triage-pr $ARGUMENTS`.
 
 This outputs a categorized inbox grouped by blast radius (Security → Architecture → Convention → Nits) with cross-bot deduplication already applied. The heavy lifting is done in TypeScript — no LLM math needed.
 
@@ -97,5 +112,15 @@ totem resolve-threads $ARGUMENTS --apply
 The verb never posts a comment, a reply or a review — the only mutation it can issue is `resolveReviewThread`, which is what the merge-ready gate's unresolved-bot-threads predicate reads. Exit `2` means it did not do everything asked (an unmatched id, a failed mutation, or a selected thread with no evidence); exit `1` means the read did not complete and NOTHING was resolved. Report what it printed, verbatim.
 
 A clean `--apply` run is NOT an allow verdict, and it clears the unresolved-bot-threads predicate only when no unresolved, non-outdated thread rooted by a known review bot remains: a `skip:no-evidence` row stays unresolved and, under `--apply`, makes the run exit 2; a run narrowed with `--ids` leaves its unnamed rows as `skip:not-selected` and exits 0. The gate re-reads the PR when `gh pr merge` runs, and a bot HIGH inline whose commit cannot be read makes the evaluation UNEVALUABLE once every earlier predicate passes — a deny the resolve run does not predict (under the pilot tier it warns; strict denies). After the apply, read the floor itself — `totem gate check --event merge-ready --payload '{"repo":"<owner/repo>","pr":$ARGUMENTS}'`, with `--tier pilot` where the installed gate is the pilot — and report that verdict beside the resolve rows, before the merge word is asked for.
+
+## Ending a blind-round audit on the bus (the completion recipe)
+
+A finished audit or round deposit for a kit that arrived by mail ends with ONE call:
+
+```bash
+totem mail reply <source dispatch path> --body-file <deposit>
+```
+
+It sends the reply into your own outbox AND writes the `processed/` mark for the source in the same call. `--no-mark` stages the reply and leaves the source unread for a later `totem mail mark <source>`. Never a hand-written mark, and never a separate send followed by a hand-written mark: the mark is the consumption record the next poll reads, and the reply verb writes it under the same resolved root as the reply — the resident checkout that hosts your seat (mmnto-ai/totem#2930). Run both calls from that resident checkout, never from a worktree: the reply refuses a worktree, and since mmnto-ai/totem#2968 so does a standalone `totem mail mark` — on a CLI before that fix the mark resolved the nearest marker, and from a worktree that minted a phantom store no poll drains. The source path is the `read:` line under the item in `totem mail`'s listing (mmnto-ai/totem#2919; the item's `filePath` under `--json`) — pass it as printed. When the send's own verify line is not in front of you, `totem mail verify <written path>` re-checks the dispatch you wrote.
 
 <!-- totem:skill-end -->

@@ -16,6 +16,8 @@
 // - NO embedding/LanceDB path — this is what makes orient run green when
 //   `@google/genai` is absent (it structurally dodges #2018).
 
+import type { ActiveFreeze } from '@mmnto/totem';
+
 import type { BoardItem } from '../adapters/github-cli-project.js';
 import type { StandardIssueWithBody } from '../adapters/issue-adapter.js';
 import type { StandardPrListItem } from '../adapters/pr-adapter.js';
@@ -59,8 +61,135 @@ export interface OrientParkedEntry {
    *  doctrine snapshot (strategy#584 read half). Additive — absent in
    *  pre-cohort reports. */
   provenance?: 'local' | 'cohort';
-  /** Snapshot package version (cohort provenance only). */
+  /**
+   * Snapshot package version: on a plain entry, cohort provenance only; on a
+   * collapsed line, the snapshot side's version whichever side renders.
+   */
   sourceVersion?: string;
+  /** The entry's machine match key (strategy#584), when it carries one. */
+  id?: string;
+  /**
+   * True on an entry into which the OTHER source's entry of the same `id` was
+   * collapsed (mmnto-ai/totem#2937): one freeze, two provenances, one line.
+   */
+  mirroredLocally?: boolean;
+  /**
+   * Which side the repo's local entry plays in a collapsed pair: `mirror` on a
+   * consumer (the local file mirrors the cohort hold; the cohort entry's fields
+   * render), `source` on the publisher (the local entry is scoped `cohort` and IS
+   * the hold the snapshot was cut from; the local entry's fields render).
+   */
+  localRole?: 'mirror' | 'source';
+  /**
+   * The bound fields (`subsystem`, `since`, `do-not`) on which the non-rendered
+   * side differs from the rendered one — present only when non-empty. On a
+   * consumer the mirror differs from the hold; on the publisher the snapshot
+   * lags the source.
+   */
+  mirrorDrift?: string[];
+}
+
+// The per-entry shape is core's own `ActiveFreeze` (a type-only import): a
+// local structural copy would keep type-checking against a stale mirror if
+// core's entry shape moved (the review fan's WARN on mmnto-ai/totem#2960).
+
+/** The fields the two sides of a collapsed pair must carry identically. */
+const MIRROR_BOUND_FIELDS = ['subsystem', 'since', 'do-not'] as const;
+
+/**
+ * A bound field's comparison form: `do-not` as a sorted list (absent = empty;
+ * duplicates count), the rest as-is with absent and the empty string alike
+ * (both render as `?`).
+ */
+function boundFieldKey(
+  entry: ActiveFreeze['entry'],
+  field: (typeof MIRROR_BOUND_FIELDS)[number],
+): string {
+  if (field === 'do-not') return JSON.stringify([...(entry['do-not'] ?? [])].sort());
+  const value = entry[field];
+  return JSON.stringify(value === undefined || value === '' ? null : value);
+}
+
+/**
+ * Collapse the two sources' entries for ONE freeze into one parked entry
+ * (mmnto-ai/totem#2937). The effective read is a union by contract — no dedup,
+ * `verify-manifest` and `doctor` read it as such — so the collapse lives at the
+ * RENDER's derivation. A local entry whose `id` a cohort entry also carries folds
+ * with it into one line naming both provenances. Which side renders depends on
+ * the local entry's own `scope`: on a consumer (`local`) the local file is a
+ * MIRROR and the cohort hold's fields render; on the publisher (`cohort`) the
+ * local entry IS the source the snapshot was cut from and its fields render,
+ * with the snapshot's version beside it. A bound field on which the other side
+ * differs is flagged. A local entry whose id no cohort entry carries, or the
+ * reverse, stays its own line — that divergence is what the union exists to
+ * surface. Id-less entries never collapse. Order is the union's, the collapsed
+ * local entry removed and the line at the cohort entry's position.
+ */
+export function collapseMirroredFreezes(entries: readonly ActiveFreeze[]): OrientParkedEntry[] {
+  const cohortIndexById = new Map<string, number>();
+  entries.forEach((f, i) => {
+    if (f.provenance === 'cohort' && f.entry.id !== undefined && !cohortIndexById.has(f.entry.id)) {
+      cohortIndexById.set(f.entry.id, i);
+    }
+  });
+  const localOf = new Map<number, ActiveFreeze>();
+  const collapsed = new Set<number>();
+  entries.forEach((f, i) => {
+    if (f.provenance !== 'local' || f.entry.id === undefined) return;
+    const j = cohortIndexById.get(f.entry.id);
+    if (j === undefined || localOf.has(j)) return;
+    localOf.set(j, f);
+    collapsed.add(i);
+  });
+  const toParked = (f: ActiveFreeze): OrientParkedEntry => ({
+    subsystem: f.entry.subsystem,
+    since: f.entry.since,
+    reason: f.entry.reason,
+    tracking: f.entry.tracking,
+    provenance: f.provenance,
+    sourceVersion: f.sourceVersion,
+    id: f.entry.id,
+  });
+  const out: OrientParkedEntry[] = [];
+  entries.forEach((cohort, i) => {
+    if (collapsed.has(i)) return;
+    const local = localOf.get(i);
+    if (local === undefined) {
+      out.push(toParked(cohort));
+      return;
+    }
+    const localRole = local.entry.scope === 'cohort' ? 'source' : 'mirror';
+    const rendered = localRole === 'source' ? local : cohort;
+    const other = localRole === 'source' ? cohort : local;
+    const parked = toParked(rendered);
+    // The snapshot's version travels with the line whichever side renders.
+    parked.sourceVersion = cohort.sourceVersion;
+    parked.mirroredLocally = true;
+    parked.localRole = localRole;
+    const drift = MIRROR_BOUND_FIELDS.filter(
+      (k) => boundFieldKey(other.entry, k) !== boundFieldKey(rendered.entry, k),
+    );
+    if (drift.length > 0) parked.mirrorDrift = [...drift];
+    out.push(parked);
+  });
+  return out;
+}
+
+/** The provenance tag a parked entry renders with, on either surface. */
+function parkedProvenanceTag(f: OrientParkedEntry, cohortLabel: string): string {
+  if (f.mirroredLocally === true) {
+    const local = f.localRole === 'source' ? 'local source' : 'local mirror';
+    return ` [${local} + ${cohortLabel}${f.sourceVersion ?? '?'}]`;
+  }
+  if (f.provenance !== 'cohort') return '';
+  return ` [${cohortLabel}${f.sourceVersion ?? '?'}]`;
+}
+
+/** The drift flag on a collapsed pair whose bound fields differ, else ''. */
+function parkedDriftTag(f: OrientParkedEntry): string {
+  if (f.mirrorDrift === undefined || f.mirrorDrift.length === 0) return '';
+  const who = f.localRole === 'source' ? 'snapshot differs' : 'local mirror differs';
+  return ` ⚠ ${who} (${f.mirrorDrift.join(', ')})`;
 }
 
 /**
@@ -114,6 +243,45 @@ export interface OrientIndexFreshness {
   stale?: boolean;
 }
 
+/** One policy row as orient lists it (mmnto-ai/totem#3106). */
+export interface OrientActionPolicyRow {
+  id: string;
+  actionKind: string;
+  disposition: 'display' | 'warn' | 'deny';
+  environment: string;
+  /** How many path globs and command patterns the row's scope declares. */
+  scope: { paths: number; commands: number };
+}
+
+/** A touched path the policy governs: the verdict's row and its disposition. */
+export interface OrientActionPolicyMatch {
+  path: string;
+  /** The winning row id, or `environment-unevaluable` when git could not be read. */
+  rowId: string;
+  /** The row's own disposition (`display` kept), else the gate's verdict. */
+  disposition: string;
+  /** True when the override env var lifted this row's `deny`. */
+  overridden?: true;
+  /** For a `subject-too-long` verdict: the rows the path was too long to compare against. */
+  tooLongFor?: string[];
+}
+
+/**
+ * The ACTION POLICY section: present only when `.totem/action-policy.json`
+ * exists. A load failure is `{ file, error }` (`file: null` when the
+ * configuration itself is corrupt or invalid); a touched-set failure keeps the
+ * rows and names itself in `touchedError`.
+ */
+export type OrientActionPolicy =
+  | {
+      file: string;
+      rows: OrientActionPolicyRow[];
+      matches: OrientActionPolicyMatch[];
+      touchedCount: number;
+      touchedError?: string;
+    }
+  | (ErrorEnvelope & { file: string | null });
+
 export interface OrientReport {
   repo: Section<string>;
   derivedAt: string;
@@ -130,6 +298,8 @@ export interface OrientReport {
    *  "no board configured" (false) from "board configured but empty" (true,
    *  `board: []`) — without it the two collapse to the same shape (Tenet 14). */
   boardConfigured: boolean;
+  /** Absent when the repository carries no `.totem/action-policy.json`. */
+  actionPolicy?: OrientActionPolicy;
 }
 
 // ─── Internal derived state ─────────────────────────────
@@ -157,6 +327,7 @@ interface DerivedState {
   boardItems: BoardItem[] | null;
   issues: Section<IssueDerivation>;
   boardConfigured: boolean;
+  actionPolicy: OrientActionPolicy | null;
 }
 
 function isError<T>(s: Section<T>): s is ErrorEnvelope {
@@ -211,14 +382,10 @@ async function deriveParked(
     // of invocation directory (one derivation, two callers — cannot diverge).
     const result = readEffectiveFreezes(repoRoot, totemDir, DOCTRINE_PIN_PACKAGE);
     return {
-      parked: result.entries.map((f) => ({
-        subsystem: f.entry.subsystem,
-        since: f.entry.since,
-        reason: f.entry.reason,
-        tracking: f.entry.tracking,
-        provenance: f.provenance,
-        sourceVersion: f.sourceVersion,
-      })),
+      // One line per freeze: the two sources' entries for one id fold into one
+      // line, the local entry's own scope deciding which side renders
+      // (mmnto-ai/totem#2937); the union itself stays undeduplicated.
+      parked: collapseMirroredFreezes(result.entries),
       freezeChannel: {
         cohortStatus: result.cohortStatus,
         cohortPackageVersion: result.cohortPackageVersion,
@@ -245,6 +412,138 @@ function underivableParked(err: unknown): {
     freezeChannel: { cohortStatus: 'underivable', warnings: [] },
   };
 }
+
+/** The `totemDir` a repository uses when its config names none. */
+const DEFAULT_TOTEM_DIR = '.totem';
+
+/**
+ * The configured `totemDir`, resolved as `totem gate check` resolves it (the
+ * config's directory, or the cwd for the global profile, joined with
+ * `config.totemDir`), so orient reads the policy the gate reads; the
+ * default `<repoRoot>/.totem` when no config resolves.
+ */
+async function resolvePolicyTotemDir(
+  cwd: string,
+  repoRoot: string,
+): Promise<{ totemDir: string } | ErrorEnvelope> {
+  const path = await import('node:path');
+  try {
+    const { isGlobalConfigPath, loadConfig, resolveConfigPath } = await import('../utils.js');
+    const configPath = resolveConfigPath(cwd);
+    const config = await loadConfig(configPath);
+    const configRoot = isGlobalConfigPath(configPath) ? cwd : path.dirname(configPath);
+    return { totemDir: path.join(configRoot, config.totemDir ?? DEFAULT_TOTEM_DIR) };
+    // totem-context: only a MISSING configuration falls back to the default totemDir (the directory an unconfigured repository uses); a corrupt or invalid one is surfaced as the section's error, never silently replaced
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === 'CONFIG_MISSING') {
+      return { totemDir: path.join(repoRoot, DEFAULT_TOTEM_DIR) };
+    }
+    return { error: errMessage(err) };
+  }
+}
+
+/** Refs the gate returns when no row governs the path. */
+const ACTION_POLICY_UNGOVERNED_REFS = new Set([
+  'no-policy-file',
+  'no-policy-match',
+  'outside-repo',
+]);
+
+/**
+ * The ACTION POLICY section (mmnto-ai/totem#3106): the policy's rows, and each
+ * touched path the gate governs, judged by the gate's own evaluator as a
+ * `Write` of that path. `null` when the file is absent (the section is
+ * omitted); a load failure is one error, never a thrown orient.
+ */
+async function deriveActionPolicy(
+  cwd: string,
+  repoRoot: string,
+): Promise<OrientActionPolicy | null> {
+  const path = await import('node:path');
+  const { ACTION_POLICY_FILE, actionPolicyEvaluator, getGitBranch, readActionPolicyConfig } =
+    await import('@mmnto/totem');
+  const resolved = await resolvePolicyTotemDir(cwd, repoRoot);
+  if (isError(resolved)) {
+    // An invalid configuration is reported only where a policy is visible: with
+    // no policy file at the default directory the section is omitted, as it is
+    // for any repository without one.
+    const fs = await import('node:fs');
+    const visible = fs.existsSync(path.join(repoRoot, DEFAULT_TOTEM_DIR, ACTION_POLICY_FILE));
+    return visible ? { file: null, error: resolved.error } : null;
+  }
+  const { totemDir } = resolved;
+  const shownDir = path.relative(repoRoot, totemDir).split(path.sep).join('/') || '.';
+  const file = `${shownDir}/${ACTION_POLICY_FILE}`;
+  let config;
+  try {
+    config = readActionPolicyConfig(totemDir);
+    // totem-context: a corrupt policy becomes the section's one error line (Tenet 4, surfaced not swallowed); the gate itself fails closed on the same file
+  } catch (err) {
+    return { file, error: errMessage(err) };
+  }
+  if (config === null) return null;
+
+  const rows: OrientActionPolicyRow[] = config.rows.map((r) => ({
+    id: r.id,
+    actionKind: r.action_kind,
+    disposition: r.disposition,
+    environment: r.environment,
+    scope: { paths: r.scope.paths?.length ?? 0, commands: r.scope.commands?.length ?? 0 },
+  }));
+
+  let touched: string[];
+  try {
+    const { deriveTouchedPaths } = await import('./orient-touched-paths.js');
+    touched = await deriveTouchedPaths(repoRoot);
+    // totem-context: an unresolvable branch scope keeps the rows and names itself as one line (Tenet 4); the policy rows are still worth showing
+  } catch (err) {
+    return { file, rows, matches: [], touchedCount: 0, touchedError: errMessage(err) };
+  }
+
+  const matches: OrientActionPolicyMatch[] = [];
+  // The override's stderr line is the gate's, not orient's: capture and drop
+  // it here, and mark the match instead.
+  const quiet = (): void => {};
+  // One branch read per orient run, however many paths a row naming an
+  // environment governs (getGitBranch never throws).
+  let branch: string | undefined;
+  const gitBranchReader = (at: string): string => (branch ??= getGitBranch(at));
+  for (const touchedPath of touched) {
+    try {
+      const verdict = actionPolicyEvaluator({ tool: 'Write', path: touchedPath }, totemDir, {
+        writeStderr: quiet,
+        gitBranchReader,
+      });
+      if (ACTION_POLICY_UNGOVERNED_REFS.has(verdict.provenance.ref)) continue;
+      const detail = verdict.provenance.detail ?? {};
+      const policyDisposition = detail.policyDisposition;
+      matches.push({
+        path: touchedPath,
+        rowId: verdict.provenance.ref,
+        disposition:
+          typeof policyDisposition === 'string' ? policyDisposition : verdict.disposition,
+        ...(detail.overriddenBy !== undefined ? { overridden: true as const } : {}),
+        ...(verdict.provenance.ref === 'subject-too-long' && Array.isArray(detail.tooLongFor)
+          ? { tooLongFor: detail.tooLongFor as string[] }
+          : {}),
+      });
+      // totem-context: a per-path evaluation failure (a path the payload parser refuses) becomes that path's own error row, never a thrown orient
+    } catch (err) {
+      matches.push({ path: touchedPath, rowId: `error: ${errMessage(err)}`, disposition: 'error' });
+    }
+  }
+  return { file, rows, matches, touchedCount: touched.length };
+}
+
+/** One rendered match line body: `path → row (disposition)`. */
+function actionPolicyMatchText(m: OrientActionPolicyMatch): string {
+  const rows = m.tooLongFor !== undefined ? `; rows ${m.tooLongFor.join(', ')}` : '';
+  return `${m.path} → ${m.rowId} (${m.disposition}${rows}${m.overridden ? ', overridden' : ''})`;
+}
+
+/** The disclosed limit of every command-text gate, one sentence. */
+const ACTION_POLICY_LIMIT_LINE =
+  "limit: renamed programs, agent-written scripts, interpreter strings and commands reached through other programs' arguments match no command row; shell strings warn when the policy has a command row.";
 
 async function derivePRs(cwd: string): Promise<Section<OrientPr[]>> {
   try {
@@ -438,12 +737,13 @@ async function derive(cwd: string): Promise<DerivedState> {
   const localSlug = isError(slugResult) ? null : `${slugResult.slug.owner}/${slugResult.slug.name}`;
   const owner = isError(slugResult) ? null : slugResult.slug.owner;
 
-  const [indexFreshness, parkedResult, openPRs, issues, board] = await Promise.all([
+  const [indexFreshness, parkedResult, openPRs, issues, board, actionPolicy] = await Promise.all([
     deriveIndexFreshness(repoRoot),
     deriveParked(repoRoot),
     derivePRs(cwd),
     deriveIssues(cwd, localSlug),
     deriveBoard(cwd, owner),
+    deriveActionPolicy(cwd, repoRoot),
   ]);
 
   return {
@@ -457,6 +757,7 @@ async function derive(cwd: string): Promise<DerivedState> {
     boardItems: board.items,
     issues,
     boardConfigured: board.configured,
+    actionPolicy,
   };
 }
 
@@ -482,6 +783,7 @@ function toReport(state: DerivedState): OrientReport {
     epics: isError(state.issues) ? { error: state.issues.error } : state.issues.epics,
     otherOpenIssues: isError(state.issues) ? { error: state.issues.error } : state.issues.others,
     boardConfigured: state.boardConfigured,
+    ...(state.actionPolicy !== null ? { actionPolicy: state.actionPolicy } : {}),
   };
 }
 
@@ -533,9 +835,7 @@ export function renderReport(report: OrientReport): string {
     for (const f of report.parked) {
       const reason = (f.reason || '').split('. ')[0];
       const name =
-        f.provenance === 'cohort'
-          ? `${f.subsystem} [cohort @ strategy-doctrine ${f.sourceVersion ?? '?'}]`
-          : f.subsystem;
+        f.subsystem + parkedProvenanceTag(f, 'cohort @ strategy-doctrine ') + parkedDriftTag(f);
       out.push(`  • ${name} (since ${f.since || '?'})${reason ? ` — ${reason}` : ''}`);
       if (f.tracking) out.push(`      tracking: ${f.tracking}`);
     }
@@ -560,6 +860,33 @@ export function renderReport(report: OrientReport): string {
       break;
   }
   for (const w of report.freezeChannel.warnings) out.push(`  ⚠ ${w}`);
+
+  // ACTION POLICY (mmnto-ai/totem#3106) — only when the file exists.
+  if (report.actionPolicy !== undefined) {
+    const ap = report.actionPolicy;
+    out.push(
+      `\n⚑ ACTION POLICY  (${ap.file ?? 'action-policy.json'}; touched = branch diff ∪ working tree)`,
+    );
+    if ('error' in ap) {
+      out.push(`  ⚠ could not derive: ${ap.error}`);
+    } else {
+      if (ap.rows.length === 0) out.push('  no rows');
+      for (const r of ap.rows) {
+        out.push(
+          `  • ${r.id}  ${r.actionKind}  ${r.disposition}  env=${r.environment}  scope: ${r.scope.paths} path(s), ${r.scope.commands} command(s)`,
+        );
+      }
+      if (ap.touchedError !== undefined) {
+        out.push(`  ⚠ touched paths could not derive: ${ap.touchedError}`);
+      } else if (ap.matches.length === 0) {
+        out.push(`  no governed touched paths (${ap.touchedCount} touched)`);
+      } else {
+        out.push(`  governed touched paths (${ap.matches.length} of ${ap.touchedCount} touched):`);
+        for (const m of ap.matches) out.push(`    ${actionPolicyMatchText(m)}`);
+      }
+      out.push(`  ${ACTION_POLICY_LIMIT_LINE}`);
+    }
+  }
 
   // OPEN PRs
   out.push('\n◐ OPEN PRs');
@@ -667,10 +994,9 @@ export function renderOrientForSession(report: OrientReport): string {
   if (isError(report.parked)) {
     out.push(`⛔ parked: ⚠ could not derive: ${report.parked.error}`);
   } else if (report.parked.length > 0) {
-    const shown = report.parked.slice(0, SESSION_PARKED_CAP).map((f) => {
-      const provTag = f.provenance === 'cohort' ? ` [cohort@${f.sourceVersion ?? '?'}]` : '';
-      return f.subsystem + provTag;
-    });
+    const shown = report.parked
+      .slice(0, SESSION_PARKED_CAP)
+      .map((f) => f.subsystem + parkedProvenanceTag(f, 'cohort@') + parkedDriftTag(f));
     const more = report.parked.length > SESSION_PARKED_CAP ? ' …' : '';
     out.push(`⛔ parked/frozen (${report.parked.length}): ${shown.join(', ')}` + more);
   }
@@ -679,6 +1005,20 @@ export function renderOrientForSession(report: OrientReport): string {
   // the full orient render carries them).
   if (report.freezeChannel.cohortStatus === 'corrupt') {
     out.push('⛔ ⚠ cohort freeze channel CORRUPT — distributed holds may be invisible');
+  }
+
+  // ACTION POLICY — one counts line (mmnto-ai/totem#3106); `totem orient` has the rows.
+  if (report.actionPolicy !== undefined) {
+    const ap = report.actionPolicy;
+    if ('error' in ap) {
+      out.push(`⚑ action policy: ⚠ could not derive: ${ap.error}`);
+    } else {
+      const touched =
+        ap.touchedError !== undefined
+          ? 'touched paths underivable'
+          : `${ap.matches.length} match(es)`;
+      out.push(`⚑ action policy: ${ap.rows.length} row(s), ${touched} — run \`totem orient\``);
+    }
   }
 
   // OPEN PRs — what's in flight.
@@ -863,6 +1203,9 @@ export async function orientCommand(opts: { json?: boolean; session?: boolean })
         ['coherence', report.coherence],
         ['epics', report.epics],
         ['otherOpenIssues', report.otherOpenIssues],
+        ...(report.actionPolicy !== undefined
+          ? [['actionPolicy', report.actionPolicy] as [string, unknown]]
+          : []),
       ];
       const candidates = sections.map(([name, section]) => {
         const failed = isError(section as Section<unknown>);

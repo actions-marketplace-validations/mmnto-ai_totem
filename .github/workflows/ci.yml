@@ -23,7 +23,7 @@ jobs:
 
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -37,6 +37,10 @@ jobs:
       # Root tool test: pins the verify-oidc visibility budget against the
       # release workflow's outer timeout-minutes cap (mmnto-ai/totem#2748).
       - run: pnpm test:verify-oidc
+
+      # Root tool test: the publish script's failure classification — a
+      # re-run's E409 on a staged version counts as published (mmnto-ai/totem#2953).
+      - run: pnpm test:publish-oidc
 
       - name: Wind Tunnel (rule fixture tests)
         run: node packages/cli/dist/index.js test
@@ -58,7 +62,7 @@ jobs:
 
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm

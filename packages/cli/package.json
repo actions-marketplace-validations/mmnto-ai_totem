@@ -1,6 +1,6 @@
 {
   "name": "@mmnto/cli",
-  "version": "2.7.0",
+  "version": "2.18.0",
   "description": "Totem: local-first toolkit that keeps AI-agent work queryable, enforceable, and derivable as plain files in your codebase",
   "type": "module",
   "engines": {
@@ -15,7 +15,8 @@
     ".": {
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "build": "tsc",

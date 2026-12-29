@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import pc from 'picocolors';
@@ -85,9 +86,16 @@ export function doctorGateFailed(results: readonly DiagnosticResult[], tier: Str
 
 // ─── Secret leak patterns ───────────────────────────────
 
+// An ASCII letter before `sk-` makes it the tail of an English word (ask-, task-, risk-, desk-),
+// never the start of a key, and a lessons corpus written in English keeps producing such
+// hyphenations; anything else before it (a quote, a bracket, `=`, `_`, a digit, a non-ASCII
+// letter, the start of the line) can precede a pasted key, so only an ASCII letter is excluded.
+// The one key shape this lets through is a key glued to the letter that ends an escape or a
+// percent-encoding (a literal backslash-n, a JSON unicode escape, a percent-encoded equals
+// sign), disclosed in the release note (mmnto-ai/totem#3131).
 const SECRET_PATTERNS: RegExp[] = [
-  /sk-[a-zA-Z0-9_-]{20,}/,
-  /sk-ant-[a-zA-Z0-9_-]{20,}/,
+  /(?<![A-Za-z])sk-[a-zA-Z0-9_-]{20,}/,
+  /(?<![A-Za-z])sk-ant-[a-zA-Z0-9_-]{20,}/,
   /ghp_[a-zA-Z0-9]{36}/,
   /ghu_[a-zA-Z0-9]{36}/,
   /AIza[a-zA-Z0-9_-]{35}/,
@@ -183,7 +191,10 @@ export function checkCompiledRules(cwd: string, totemDir = '.totem'): Diagnostic
  */
 export async function checkGitHooks(
   cwd: string,
-  config?: { totemDir?: string; hooks?: { tier?: 'strict' | 'standard' } },
+  config?: {
+    totemDir?: string;
+    hooks?: { tier?: 'strict' | 'standard'; agentArming?: 'off' | 'strict' };
+  },
 ): Promise<DiagnosticResult> {
   const gitRoot = resolveGitRoot(cwd);
   if (!gitRoot) {
@@ -207,6 +218,43 @@ export async function checkGitHooks(
   } catch {
     hooksDir = path.join(gitRoot, '.git', 'hooks');
   }
+  // Since mmnto-ai/totem#3122 the shared hooks are the main worktree's to write. From
+  // a linked worktree of a non-bare repository this row judges hooks every worktree
+  // runs against THIS checkout's templates, and its remedies run from here would skip
+  // (a bare install) or write this checkout's templates for every worktree
+  // (`--force`), so the row says what it compared against and sends the remedy to
+  // the main worktree. A hooks dir no other worktree runs (read from git in each)
+  // is this worktree's own and reads as before.
+  // An installer module that fails to load is reported by the sensor below as
+  // 'unavailable' (mmnto-ai/totem#2701), so this read maps that one rejection to
+  // "not a linked worktree" instead of pre-empting the sensor's report with its own
+  // throw. The predicate asks git and reads the `.git` pointer file only when git
+  // fails; a pointer that exists but cannot be read is a broken repository and stays
+  // loud there (Tenet 4), as `resolveHooksDir` beside it does, so no catch wraps it.
+  const installer = await import('./install-hooks.js').then(
+    (module) => module,
+    () => null,
+  );
+  const judgment = installer === null ? null : installer.sharedHooksJudgment(gitRoot, hooksDir);
+  const ownedByMainWorktree = judgment !== null && judgment.ownedByMainWorktree;
+  // When the dir counts as shared only because a sibling could not answer, or git
+  // could not list the worktrees, the row says so: the remedy is to fix that sibling.
+  const unansweredNote =
+    judgment === null || !judgment.ownedByMainWorktree || judgment.runs
+      ? ''
+      : !judgment.listed
+        ? '; shared because git could not list the worktrees of this repository'
+        : judgment.unanswered.length > 0
+          ? `; shared because ${judgment.unanswered.length} worktree(s) could not say which hooks directory they run: ${judgment.unanswered.join(', ')}`
+          : '';
+  // The redirect LEADS the remedy, so the first thing a reader copies is the safe
+  // instruction and the command that would revert the shared hooks comes after it.
+  const fromMainWorktree = ownedByMainWorktree
+    ? "From this linked worktree, run the remedy from the main worktree — the hooks are shared by every worktree of the repository, a bare install from here skips them, and `--force` from here writes THIS checkout's templates for all of them (mmnto-ai/totem#3122). The remedy there: "
+    : '';
+  const judgedHere = ownedByMainWorktree
+    ? ` (judged against this checkout's templates; the main worktree's may be newer${unansweredNote})`
+    : '';
   const markers: { file: string; marker: string }[] = [
     { file: 'pre-commit', marker: '[totem] pre-commit hook' },
     { file: 'pre-push', marker: '[totem] pre-push hook' },
@@ -241,9 +289,8 @@ export async function checkGitHooks(
       return {
         name: 'Git Hooks',
         status: 'warn',
-        message: `All ${markers.length} hooks installed, but they could not be compared against the canonical rendered for totemDir '${sensed.totemDir}': ${sensed.failure}`,
-        remediation:
-          'totem hook install --force (re-renders the four hooks from the current config)',
+        message: `All ${markers.length} hooks installed, but they could not be compared against the canonical rendered for totemDir '${sensed.totemDir}': ${sensed.failure}${judgedHere}`,
+        remediation: `${fromMainWorktree}totem hook install --force (re-renders the four hooks from the current config)`,
       };
     }
     const stale = sensed.stale;
@@ -324,6 +371,7 @@ export async function checkGitHooks(
         );
       }
       const remediation =
+        fromMainWorktree +
         clauses.join('; ') +
         (appended.length > 0
           ? ' — `--force` rewrites the whole file and would overwrite your own hook content'
@@ -347,14 +395,14 @@ export async function checkGitHooks(
       return {
         name: 'Git Hooks',
         status: 'warn',
-        message,
+        message: message + judgedHere,
         remediation,
       };
     }
     return {
       name: 'Git Hooks',
       status: 'pass',
-      message: `All ${markers.length} hooks installed`,
+      message: `All ${markers.length} hooks installed${judgedHere}`,
     };
   }
 
@@ -362,7 +410,7 @@ export async function checkGitHooks(
     name: 'Git Hooks',
     status: 'warn',
     message: `${installed}/${markers.length} hooks installed (missing: ${missing.join(', ')})`,
-    remediation: 'totem hooks',
+    remediation: `${fromMainWorktree}totem hooks`,
   };
 }
 
@@ -434,11 +482,20 @@ function totemOwnedBlock(text: string, marker: string, endMarker: string): strin
  * assignment — a comment quoting one does not count), so a hook installed with
  * `--strict` on a repo whose config says nothing is never reported as drift — and
  * never handed a `--force` that would silently downgrade it to standard.
+ *
+ * The agent arming IS an axis (mmnto-ai/totem#3130): `hooks.agentArming` has no
+ * flag spelling, only the tracked config, so a hook whose rendered
+ * `TOTEM_HOOK_AGENT_ARMING` differs from the repo's configured value (absent ⇒
+ * `off`) is genuine drift between a tracked file and the installed hook, and the
+ * shape-specific remedy re-renders it.
  */
 async function hooksStaleAgainstCanonical(
   gitRoot: string,
   hooksDir: string,
-  config?: { totemDir?: string; hooks?: { tier?: 'strict' | 'standard' } },
+  config?: {
+    totemDir?: string;
+    hooks?: { tier?: 'strict' | 'standard'; agentArming?: 'off' | 'strict' };
+  },
 ): Promise<HookCanonicalSense> {
   let totemDir = config?.totemDir;
   try {
@@ -450,9 +507,15 @@ async function hooksStaleAgainstCanonical(
     if (hooks.hookTotemDirProblem(totemDir) !== null) {
       return { kind: 'sensed', totemDir, stale: [] };
     }
-    type Render = { tier: 'strict' | 'standard'; totemDir: string; fallbackCmd: string };
+    type Render = {
+      tier: 'strict' | 'standard';
+      agentArming: 'off' | 'strict';
+      totemDir: string;
+      fallbackCmd: string;
+    };
     const base: Render = {
       tier: config?.hooks?.tier ?? 'standard',
+      agentArming: config?.hooks?.agentArming ?? hooks.DEFAULT_AGENT_ARMING,
       totemDir,
       fallbackCmd: hooks.getFallbackCommand(gitRoot),
     };
@@ -1187,6 +1250,266 @@ export function checkSecretsFileTracked(cwd: string, totemDir = '.totem'): Diagn
   };
 }
 
+// ─── Stray `.totem/` markers (mmnto-ai/totem#2938) ───────
+
+/** Directories the stray-marker sweep never descends into. */
+const STRAY_MARKER_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'coverage', '.lancedb']);
+/** Depth and breadth bounds: a doctor row, not a crawl. */
+const STRAY_MARKER_MAX_DEPTH = 8;
+const STRAY_MARKER_MAX_DIRS = 20_000;
+/** How many strays the row names before it counts the rest. */
+const STRAY_MARKER_LIST_MAX = 8;
+
+/** What a tracking probe answers for one stray: the two facts, or the honest third state with its reason. */
+export type TrackingAnswer = 'tracked' | 'untracked' | { state: 'unknown'; reason: string };
+
+export interface StrayTotemMarkers {
+  /** Minted residue: `.totem/` directories git tracks nothing under. */
+  untracked: string[];
+  /** Committed fixtures: `.totem/` directories with tracked content — named, not warned. */
+  tracked: string[];
+  /** Markers whose tracking could not be checked (git failed or could not be spawned). */
+  unverified: string[];
+  /** Why tracking could not be checked, when it could not — the probe's own words. */
+  trackingError: string | null;
+  /** The breadth or depth bound stopped the sweep before it finished. */
+  truncated: boolean;
+  /** Directories the sweep could not read and skipped — a clean answer is never claimed over them. */
+  unreadable: number;
+}
+
+/**
+ * The tracking probe: whether git tracks anything under `rel` (a repo-relative
+ * directory). The split between minted residue and committed fixtures is what
+ * makes the row mean something: the fixtures a test suite needs are permanent,
+ * the residue a tool left is the thing to remove. A git that exits non-zero or
+ * cannot be spawned answers `unknown` — never "untracked", which would call a
+ * fixture residue with every test green (greptile on mmnto-ai/totem#2974).
+ * `env` is the scrubbed environment (`envWithoutGitLocation`): a hook exports
+ * `GIT_DIR`-class variables, and with them `git ls-files` reads ANOTHER
+ * repository's index despite `cwd` (mmnto-ai/totem#2801).
+ */
+export function gitTracksPath(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+): (rel: string) => TrackingAnswer {
+  return (rel) => {
+    try {
+      // `--literal-pathspecs`: the path is a directory name, never a glob — a
+      // `*`, `?` or `[` in it must not expand (leg 2 F6 on mmnto-ai/totem#2938).
+      const result = spawnSync('git', ['--literal-pathspecs', 'ls-files', '--', rel], {
+        cwd: root,
+        encoding: 'utf-8',
+        env,
+      });
+      if (result.error) return { state: 'unknown', reason: result.error.message };
+      if (result.status !== 0) {
+        return {
+          state: 'unknown',
+          reason: `git ls-files exited ${String(result.status)}${(result.stderr ?? '').trim() ? `: ${(result.stderr ?? '').trim()}` : ''}`,
+        };
+      }
+      return (result.stdout ?? '').trim().length > 0 ? 'tracked' : 'untracked';
+      // totem-context: a spawn that throws is the same unknown state as a spawn that reports an error — surfaced on the row as "tracking could not be checked", never swallowed into a tracking verdict.
+    } catch (err) {
+      return { state: 'unknown', reason: err instanceof Error ? err.message : String(err) };
+    }
+  };
+}
+
+/** Test seam for the directory reader; production callers omit it. */
+export type ReadDirFn = (dir: string) => fs.Dirent[];
+
+const readDirEntries: ReadDirFn = (dir) => fs.readdirSync(dir, { withFileTypes: true });
+
+/**
+ * Every `.totem/` (or `<totemDir>/`) directory under `root` that is not the
+ * repository's own root marker, as forward-slash paths relative to `root`,
+ * in directory order, split by whether git tracks anything under it. A
+ * configured `totemDir` may be multi-segment (`state/totem`), so a marker is
+ * matched on its trailing path segments, never on one entry name alone
+ * (CodeRabbit on mmnto-ai/totem#2974); a literal `.totem` matches everywhere,
+ * and a single-segment configured name (`totem`) matches every directory of
+ * that name, since nothing else distinguishes a stray from the marker by
+ * shape. Two directories are ROOT markers, never strays, and both are
+ * descended (their `temp/` trees are where `totem spec` scratch checkouts
+ * leave strays): the configured `<root>/<totemDir>` and the literal
+ * `<root>/.totem`, which the mail verbs keep their orchestration tree under
+ * and the reader root classifier requires whatever `totemDir` says (leg 3 on
+ * mmnto-ai/totem#2974 — calling it residue told a configured repository to
+ * delete its mail store). A STRAY is never descended, since whatever it holds
+ * is the same residue; a directory holding its own `.git` (a nested
+ * repository, a submodule, a vendored checkout) is neither descended nor
+ * listed — its `.totem/` is that repository's root marker. An unreadable
+ * directory is skipped AND counted, and `truncated` is set when the breadth
+ * bound stopped the sweep or the depth bound pruned a directory that had
+ * something below it, so a clean answer is never claimed for a tree the row
+ * did not finish — while an empty leaf at the depth bound is not a cut.
+ */
+export function findStrayTotemMarkers(
+  root: string,
+  totemDir = '.totem',
+  isTracked: (rel: string) => TrackingAnswer = gitTracksPath(root),
+  readDir: ReadDirFn = readDirEntries,
+): StrayTotemMarkers {
+  const base = path.resolve(root);
+  const rootMarker = path.resolve(base, totemDir);
+  const literalRootMarker = path.resolve(base, '.totem');
+  const markerSegments = path.relative(base, rootMarker).split(path.sep).filter(Boolean);
+  const strays: string[] = [];
+  let visited = 0;
+  let unreadable = 0;
+  // Two bounds, two consequences: the breadth bound ABORTS the sweep (nothing
+  // after it is honest), the depth bound PRUNES the branch it hit and records
+  // the overrun — a first deep branch must not end the sweep before a sibling
+  // stray at depth 1 is seen (leg 2 F1 on mmnto-ai/totem#2938).
+  let aborted = false;
+  let depthCut = false;
+  const isConfiguredMarker = (full: string): boolean => {
+    if (markerSegments.length === 0) return false;
+    const parts = path.relative(base, full).split(path.sep);
+    if (parts.length < markerSegments.length) return false;
+    const tail = parts.slice(-markerSegments.length);
+    return tail.every((part, i) => part === markerSegments[i]);
+  };
+  const walk = (dir: string, depth: number): void => {
+    if (aborted) return;
+    if (depth > STRAY_MARKER_MAX_DEPTH) {
+      // The bound prunes here; it is a CUT only when something lies below —
+      // an empty leaf at the bound leaves the sweep complete (leg 3 F7 on
+      // mmnto-ai/totem#2974: every deep empty `src/` made the row warn).
+      try {
+        if (readDir(dir).some((e) => e.isDirectory())) depthCut = true;
+        // totem-context: an unreadable directory at the bound is counted like any other unreadable directory — disclosed on the row, never read as a clean leaf.
+      } catch {
+        unreadable += 1;
+      }
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = readDir(dir);
+      // totem-context: an unreadable directory is skipped AND counted — the row discloses the count beside the bounds, so a permission hole never reads as a clean subtree (greptile on mmnto-ai/totem#2974).
+    } catch {
+      unreadable += 1;
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (++visited > STRAY_MARKER_MAX_DIRS) {
+        aborted = true;
+        return;
+      }
+      const full = path.join(dir, entry.name);
+      const isMarker = entry.name === '.totem' || isConfiguredMarker(full);
+      const resolved = path.resolve(full);
+      if (isMarker && resolved !== rootMarker && resolved !== literalRootMarker) {
+        strays.push(path.relative(base, full).split(path.sep).join('/'));
+        continue;
+      }
+      if (!isMarker && STRAY_MARKER_SKIP_DIRS.has(entry.name)) continue;
+      if (!isMarker && fs.existsSync(path.join(full, '.git'))) continue;
+      walk(full, depth + 1);
+    }
+  };
+  walk(base, 0);
+  // One tracking probe per stray (each is a git spawn).
+  const tracked: string[] = [];
+  const untracked: string[] = [];
+  const unverified: string[] = [];
+  let trackingError: string | null = null;
+  for (const rel of strays) {
+    const answer = isTracked(rel);
+    if (answer === 'tracked') tracked.push(rel);
+    else if (answer === 'untracked') untracked.push(rel);
+    else {
+      unverified.push(rel);
+      trackingError ??= answer.reason;
+    }
+  }
+  return {
+    untracked,
+    tracked,
+    unverified,
+    trackingError,
+    truncated: aborted || depthCut,
+    unreadable,
+  };
+}
+
+/** Name the first few paths and count the rest. */
+function listStrays(paths: readonly string[]): string {
+  const shown = paths.slice(0, STRAY_MARKER_LIST_MAX).join(', ');
+  return paths.length > STRAY_MARKER_LIST_MAX
+    ? `${shown} (+${paths.length - STRAY_MARKER_LIST_MAX} more)`
+    : shown;
+}
+
+/**
+ * Sensor row (never gates): `.totem/` directories under this repository that
+ * are not its root marker. Until mmnto-ai/totem#2938 the nearest-marker walk
+ * every reader verb shares stopped at one of these — a poll from
+ * `<repo>/packages/cli` read an empty workspace as clean, a mark landed in a
+ * store no poll drains. The walk now prefers the repository toplevel, so a
+ * stray no longer captures a verb; the row closes the loop on the residue
+ * and on whatever is still minting it. Minted residue (untracked) warns;
+ * committed fixtures (tracked) are named and pass, since a test suite keeps
+ * them on purpose. The sweep is rooted at the repository toplevel, not the
+ * cwd, so a doctor run from a subdirectory reads the same tree.
+ */
+export async function checkStrayTotemMarkers(
+  cwd: string,
+  totemDir = '.totem',
+): Promise<DiagnosticResult> {
+  const name = 'Stray Markers';
+  const { envWithoutGitLocation, findRepoRootSync } = await import('@mmnto/totem');
+  const root = findRepoRootSync(cwd) ?? cwd;
+  // The tracking probe runs with git's location variables scrubbed: under a
+  // hook, an inherited GIT_DIR would make `ls-files` read another repository's
+  // index despite `cwd` (mmnto-ai/totem#2801; greptile on mmnto-ai/totem#2974).
+  const sweep = findStrayTotemMarkers(root, totemDir, gitTracksPath(root, envWithoutGitLocation()));
+  const { untracked, tracked, unverified, trackingError, truncated, unreadable } = sweep;
+  const limits: string[] = [];
+  if (truncated) {
+    limits.push(
+      `the sweep stopped at its bounds — ${STRAY_MARKER_MAX_DIRS} directories or depth ${STRAY_MARKER_MAX_DEPTH}`,
+    );
+  }
+  if (unreadable > 0) {
+    limits.push(`${unreadable} unreadable director${unreadable === 1 ? 'y' : 'ies'} skipped`);
+  }
+  const suffix = limits.length > 0 ? ` (${limits.join('; ')} — the list may be incomplete)` : '';
+  const fixtures =
+    tracked.length > 0
+      ? `; ${tracked.length} committed fixture marker${tracked.length === 1 ? '' : 's'} (tracked, no verb runs from ${tracked.length === 1 ? 'it' : 'them'}): ${listStrays(tracked)}`
+      : '';
+  const unchecked =
+    unverified.length > 0
+      ? `; ${unverified.length} marker${unverified.length === 1 ? '' : 's'} whose tracking could not be checked (${trackingError ?? 'git unavailable'}): ${listStrays(unverified)}`
+      : '';
+  const incomplete = truncated || unreadable > 0 || unverified.length > 0;
+  const uncheckedAdvice =
+    'The markers named as unchecked are neither fixture nor residue here, because git did not answer: run doctor where git answers for this repository, and until it does give each of them the caution residue would get.';
+  const residueAdvice =
+    'A reader verb run beneath one of these resolved it as the repo root before mmnto-ai/totem#2938 (an empty workspace read as clean; a mark in a store no poll drains). The toplevel now wins the walk, but whatever minted these still writes there: remove each minted marker, or the tool that mints it.';
+  if (untracked.length === 0) {
+    return {
+      name,
+      status: incomplete ? 'warn' : 'pass',
+      message: `no minted ${totemDir}/ under this repository other than its root marker${fixtures}${unchecked}${suffix}`,
+      ...(incomplete ? { gateExempt: true as const } : {}),
+      ...(unverified.length > 0 ? { remediation: uncheckedAdvice } : {}),
+    };
+  }
+  return {
+    name,
+    status: 'warn',
+    gateExempt: true,
+    message: `${untracked.length} minted ${totemDir}/ director${untracked.length === 1 ? 'y' : 'ies'} under this repository (untracked residue): ${listStrays(untracked)}${fixtures}${unchecked}${suffix}`,
+    remediation: unverified.length > 0 ? `${residueAdvice} ${uncheckedAdvice}` : residueAdvice,
+  };
+}
+
 // ─── AGENTS.md canonical-redirect check (Proposal 272 § 6.7 / mmnto-ai/totem#1905) ───
 
 /**
@@ -1277,6 +1600,435 @@ export function checkAgentsMdCanonical(cwd: string): DiagnosticResult {
     name: 'AGENTS.md Canonical',
     status: 'pass',
     message: `CLAUDE.md is a verbose redirect (${bytes} bytes)`,
+  };
+}
+
+// ─── Gemini workspace-trust sensor (mmnto-ai/totem#2933) ─────────────
+
+/** The repository's Gemini CLI settings file, relative to the cwd. */
+const GEMINI_SETTINGS_RELATIVE_PATH = path.join('.gemini', 'settings.json');
+/** Gemini CLI's global directory name, under its home directory. */
+const GEMINI_DIR_NAME = '.gemini';
+/** Gemini CLI's trust file name, inside its global runtime directory. */
+const GEMINI_TRUST_FILE_NAME = 'trustedFolders.json';
+/** Environment inputs Gemini CLI 0.61.0 reads when it locates the trust file. */
+const GEMINI_ENV_TRUST_FILE_PATH = 'GEMINI_CLI_TRUSTED_FOLDERS_PATH';
+const GEMINI_ENV_HOME = 'GEMINI_CLI_HOME';
+const GEMINI_ENV_SANDBOX = 'SANDBOX';
+const GEMINI_SANDBOX_EXEC = 'sandbox-exec';
+
+/** The rule's own folder and everything under it is trusted. */
+const GEMINI_TRUST_FOLDER = 'TRUST_FOLDER';
+/** The PARENT of the rule's folder (and everything under it) is trusted. */
+const GEMINI_TRUST_PARENT = 'TRUST_PARENT';
+/** The rule's folder and everything under it is not trusted. */
+const GEMINI_DO_NOT_TRUST = 'DO_NOT_TRUST';
+
+const GEMINI_TRUST_VALUES: ReadonlySet<string> = new Set([
+  GEMINI_TRUST_FOLDER,
+  GEMINI_TRUST_PARENT,
+  GEMINI_DO_NOT_TRUST,
+]);
+
+/** Cap on any file-controlled text this row echoes back to the terminal. */
+const GEMINI_TRUST_DISPLAY_MAX = 120;
+/** Code points from 0 up to (excluding) this value are C0 controls. */
+const C0_CONTROL_END = 0x20;
+/** DEL through the end of the C1 control range, inclusive. */
+const C1_CONTROL_START = 0x7f;
+const C1_CONTROL_END = 0x9f;
+/** LEFT-TO-RIGHT MARK and RIGHT-TO-LEFT MARK. */
+const BIDI_MARK_START = 0x200e;
+const BIDI_MARK_END = 0x200f;
+/** The bidirectional embedding and override controls (LRE through RLO). */
+const BIDI_EMBED_START = 0x202a;
+const BIDI_EMBED_END = 0x202e;
+/** The bidirectional isolate controls (LRI through PDI). */
+const BIDI_ISOLATE_START = 0x2066;
+const BIDI_ISOLATE_END = 0x2069;
+/** ARABIC LETTER MARK, a bidirectional mark outside the ranges above. */
+const ARABIC_LETTER_MARK = 0x061c;
+/** LINE SEPARATOR and PARAGRAPH SEPARATOR (line-forging in some terminals). */
+const LINE_SEPARATOR = 0x2028;
+const PARAGRAPH_SEPARATOR = 0x2029;
+
+/** The character that marks a Windows 8.3 short-name segment. */
+const WINDOWS_SHORT_NAME_MARK = '~';
+
+/**
+ * `undecidable`: a path the judgment would compare carries a Windows short
+ * name, which Gemini CLI expands natively and this port does not.
+ */
+export type GeminiTrustVerdict = 'trusted' | 'do-not-trust' | 'untrusted' | 'undecidable';
+
+function isDisplayHostile(code: number): boolean {
+  return (
+    code < C0_CONTROL_END ||
+    (code >= C1_CONTROL_START && code <= C1_CONTROL_END) ||
+    (code >= BIDI_MARK_START && code <= BIDI_MARK_END) ||
+    (code >= BIDI_EMBED_START && code <= BIDI_EMBED_END) ||
+    (code >= BIDI_ISOLATE_START && code <= BIDI_ISOLATE_END) ||
+    code === ARABIC_LETTER_MARK ||
+    code === LINE_SEPARATOR ||
+    code === PARAGRAPH_SEPARATOR
+  );
+}
+
+/**
+ * Terminal-safe rendering of file-controlled text. Sync on purpose: the core
+ * `sanitizeForTerminal` rides a dynamic import, and this row stays sync.
+ * Replaced: the C0, DEL and C1 controls (the ANSI and line-forging vectors);
+ * the bidirectional marks (LRM, RLM, ALM), embeddings, overrides and isolates
+ * (the display-reordering vectors); and the line and paragraph separators.
+ * The result is capped on code points, so the cap never splits a surrogate
+ * pair.
+ */
+function sanitizeGeminiTrustText(text: string): string {
+  const points = Array.from(text).map((ch) =>
+    isDisplayHostile(ch.codePointAt(0) ?? 0) ? '?' : ch,
+  );
+  return points.length > GEMINI_TRUST_DISPLAY_MAX
+    ? `${points.slice(0, GEMINI_TRUST_DISPLAY_MAX).join('')}…`
+    : points.join('');
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function describeJsonKind(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'an array';
+  return `a ${typeof value}`;
+}
+
+function errorReason(err: unknown): string {
+  return sanitizeGeminiTrustText(err instanceof Error ? err.message : String(err));
+}
+
+function isMissingFileError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * The pure judgment behind the `Gemini Workspace Trust` row: a port, by
+ * reading, of Gemini CLI 0.61.0's own rule (`LoadedTrustedFolders.isPathTrusted`
+ * with `normalizePath`, `isSubpath` and `getRealPath2`, in the core bundle's
+ * `packages/core/dist/src/utils/trust.js` and `paths.js`). Factored out so the
+ * win32, darwin and linux branches are all testable on any host: `platform`
+ * picks the path flavour and the case folding; the row passes
+ * `process.platform`. `trust` must already be validated (every value is one
+ * of the three known trust values), in the file's own order.
+ *
+ * The rule, as the source reads:
+ * - every key is normalised (resolved, separators turned to `/`, lower-cased
+ *   on win32 and darwin); a later duplicate replaces an earlier one's value
+ *   and keeps its position, as Gemini's own keyed object does;
+ * - a rule's effective folder is its key, or the key's parent for
+ *   `TRUST_PARENT`; the target and each effective folder are realpathed
+ *   (a path that cannot be resolved is used as it is) and normalised;
+ * - a rule matches when its effective folder is the target or an ancestor of
+ *   it; of the matching rules the one with the LONGEST normalised key wins,
+ *   the first in file order on a tie (the source's strict `>`);
+ * - the winner decides: `DO_NOT_TRUST` is not trusted, `TRUST_FOLDER` and
+ *   `TRUST_PARENT` are trusted; no matching rule is unlisted.
+ *
+ * Not ported, and refused instead: on win32, when either path contains `~`,
+ * the source's `isSubpath` sends both through the native realpath, which
+ * expands 8.3 short names. This port does not, so on win32 a target, key or
+ * effective folder containing `~` returns `undecidable` rather than a verdict
+ * that could differ from Gemini's (measured: a short-name `DO_NOT_TRUST` key
+ * under a `TRUST_FOLDER` ancestor read as trusted). On darwin and linux `~`
+ * is an ordinary character and is judged as any other.
+ *
+ * `realpath` defaults to identity: a caller who omits it does not follow
+ * junctions or symlinks. The row always passes the real one.
+ */
+export function judgeGeminiTrust(
+  target: string,
+  trust: ReadonlyMap<string, string> | Readonly<Record<string, string>>,
+  platform: NodeJS.Platform,
+  realpath: (p: string) => string = (p) => p,
+): GeminiTrustVerdict {
+  const isWin = platform === 'win32';
+  const foldsCase = isWin || platform === 'darwin';
+  const pm = isWin ? path.win32 : path.posix;
+  // Gemini's `normalizePath`: resolve, every backslash to `/`, fold case.
+  const normalise = (raw: string): string => {
+    const absolute = pm.resolve(raw).split('\\').join('/');
+    return foldsCase ? absolute.toLowerCase() : absolute;
+  };
+  // Gemini's `getRealPath2`: the real path when it resolves, else the input.
+  const real = (p: string): string => {
+    try {
+      return realpath(p);
+      // totem-context: an unresolvable path is used as it is, exactly as Gemini CLI's getRealPath2 does on a missing path or a realpath failure
+    } catch {
+      return p;
+    }
+  };
+  // Gemini's `isSubpath(parent, child)`: equal or under, by `path.relative`.
+  const isSubpath = (parent: string, child: string): boolean => {
+    let p = pm.resolve(parent);
+    let c = pm.resolve(child);
+    if (platform === 'darwin') {
+      p = p.toLowerCase();
+      c = c.toLowerCase();
+    }
+    const rel = pm.relative(p, c);
+    return !rel.startsWith(`..${pm.sep}`) && rel !== '..' && !pm.isAbsolute(rel);
+  };
+
+  // A Map keeps a `__proto__` key as data and mirrors Gemini's keyed object:
+  // a later duplicate overwrites the value and keeps the first position.
+  const rules = new Map<string, string>();
+  const source = trust instanceof Map ? trust.entries() : Object.entries(trust);
+  for (const [key, value] of source) rules.set(normalise(key), value);
+
+  const hasShortName = (p: string): boolean => isWin && p.includes(WINDOWS_SHORT_NAME_MARK);
+  const location = normalise(real(target));
+  if (hasShortName(normalise(target)) || hasShortName(location)) return 'undecidable';
+  let longest = -1;
+  let winner: string | undefined;
+  for (const [rulePath, level] of rules) {
+    const effective = level === GEMINI_TRUST_PARENT ? pm.dirname(rulePath) : rulePath;
+    const realEffective = normalise(real(effective));
+    if (hasShortName(rulePath) || hasShortName(realEffective)) return 'undecidable';
+    if (isSubpath(realEffective, location) && rulePath.length > longest) {
+      longest = rulePath.length;
+      winner = level;
+    }
+  }
+  if (winner === GEMINI_DO_NOT_TRUST) return 'do-not-trust';
+  if (winner === GEMINI_TRUST_FOLDER || winner === GEMINI_TRUST_PARENT) return 'trusted';
+  return 'untrusted';
+}
+
+/**
+ * Where Gemini CLI 0.61.0 reads its trust file (`Storage.getTrustedFoldersPath`
+ * and `homedir`): `GEMINI_CLI_TRUSTED_FOLDERS_PATH` when set; otherwise the
+ * global runtime directory under the home Gemini uses — `GEMINI_CLI_HOME` when
+ * set, else the OS home — which is `<home>/.cache/.gemini` under
+ * `SANDBOX=sandbox-exec` and `<home>/.gemini` otherwise (the OS temp directory
+ * stands in for an empty home). An unset and an empty variable read the same,
+ * as the source's truthiness checks do. A relative override is resolved from
+ * `cwd`.
+ */
+function geminiTrustFilePath(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+  osHome: string,
+): string {
+  const override = env[GEMINI_ENV_TRUST_FILE_PATH];
+  if (override) return path.resolve(cwd, override);
+  const home = env[GEMINI_ENV_HOME] || osHome; // `||`, not `??`: an empty value falls through, as in the source
+  if (env[GEMINI_ENV_SANDBOX] === GEMINI_SANDBOX_EXEC && home) {
+    return path.join(home, '.cache', GEMINI_DIR_NAME, GEMINI_TRUST_FILE_NAME);
+  }
+  return path.join(home || os.tmpdir(), GEMINI_DIR_NAME, GEMINI_TRUST_FILE_NAME);
+}
+
+/**
+ * Sensor row (never gates): whether Gemini CLI's trust file trusts this
+ * folder, for a directory whose `.gemini/settings.json` declares a
+ * project-level MCP server. It reads the directory `totem doctor` runs in, as
+ * Gemini CLI 0.61.0 reads `<cwd>/.gemini/settings.json` with no walk up. Gemini CLI suppresses MCP servers in a workspace
+ * folder it does not trust, so a Gemini seat here can lose the Totem MCP tools
+ * without a word; this row is what that seat can run to get the diagnosis
+ * (mmnto-ai/totem#2933, ask 2).
+ *
+ * The limit, stated plainly: the rule is read from Gemini CLI 0.61.0's own
+ * source (see `judgeGeminiTrust`: the longest matching key wins, `TRUST_PARENT`
+ * means the key's parent, paths are realpathed, case folds on Windows and
+ * macOS) and the file was measured on that version on one machine; a later
+ * version may move it. The row reads the trust file only. It does NOT read
+ * `GEMINI_RESTRICTED_MODE`, `GEMINI_CLI_TRUST_WORKSPACE`, the
+ * `security.folderTrust.enabled` setting (when that is false Gemini CLI trusts
+ * every folder), IDE workspace trust, or user-level and extension MCP servers.
+ * It parses strict JSON, where Gemini CLI also accepts comments. On Windows it
+ * declines when this folder's path or ANY trust-file key contains `~` (a short
+ * name, which Gemini CLI resolves natively and this row does not), so one such
+ * key makes the row decline for every folder on that machine. Relative keys and a relative
+ * `GEMINI_CLI_TRUSTED_FOLDERS_PATH` resolve against the doctor's cwd, where
+ * Gemini CLI uses its own launch cwd. It declines (`skip`, with its reason)
+ * on anything it does not recognise and never reports `pass` on a state it
+ * could not read. It never throws, and every result carries
+ * `gateExempt: true`.
+ *
+ * `deps` injects the OS home directory, the environment, the file read, the
+ * existence probe and the realpath, so no test touches the real `~/.gemini`
+ * or the file system.
+ */
+export function checkGeminiWorkspaceTrust(
+  cwd: string,
+  deps?: {
+    homeDir?: string;
+    readFile?: (p: string) => string;
+    realpath?: (p: string) => string;
+    exists?: (p: string) => boolean;
+    env?: Readonly<Record<string, string | undefined>>;
+    /**
+     * Test seam for the platform branch; production callers omit it. The row
+     * resolves relative keys with the HOST's `path`, so a row-level test that
+     * sets `platform: 'win32'` on a posix host exercises the short-name
+     * refusal faithfully but not win32 path resolution; the pure
+     * `judgeGeminiTrust` tests cover that for every platform.
+     */
+    platform?: NodeJS.Platform;
+  },
+): DiagnosticResult {
+  const name = 'Gemini Workspace Trust';
+  const readFile = deps?.readFile ?? ((p: string) => fs.readFileSync(p, 'utf-8'));
+  const realpath = deps?.realpath ?? ((p: string) => fs.realpathSync(p));
+  const exists = deps?.exists ?? ((p: string) => fs.existsSync(p));
+  const remediation =
+    'Run /permissions in Gemini CLI to change this folder\'s trust level (an unlisted folder also prompts on an interactive start), or use the CLI in the meantime: totem search "<query>"';
+  const mayFilter =
+    'so it may filter MCP servers here and the Totem MCP tools may be absent from a Gemini session';
+  const rejected =
+    'Gemini CLI 0.61.0 itself rejects this file (a fatal configuration error at start) when folder trust is on, the default; trust state not derivable';
+  const skip = (message: string): DiagnosticResult => ({
+    name,
+    status: 'skip',
+    message,
+    gateExempt: true,
+  });
+
+  // 1. Applicability: this directory wires Gemini CLI to at least one MCP server.
+  const settingsPath = path.join(cwd, GEMINI_SETTINGS_RELATIVE_PATH);
+  let settingsRaw: string;
+  try {
+    settingsRaw = readFile(settingsPath);
+    // totem-context: a read failure is this sensor declining to judge — reported as a skip with its reason, never a throw (Tenet 13)
+  } catch (err) {
+    if (isMissingFileError(err)) {
+      return skip(
+        'no .gemini/settings.json in this directory — no project-level Gemini CLI wiring here (this row checks the directory doctor runs in, the same directory it judges trust for)',
+      );
+    }
+    return skip(`.gemini/settings.json is unreadable: ${errorReason(err)}`);
+  }
+  let settings: unknown;
+  try {
+    settings = JSON.parse(settingsRaw);
+    // totem-context: a parse failure is this sensor declining to judge — reported as a skip with its reason, never a throw (Tenet 13)
+  } catch (err) {
+    return skip(
+      `.gemini/settings.json is not valid strict JSON: ${errorReason(err)} — Gemini CLI accepts comments in this file; this row reads strict JSON only`,
+    );
+  }
+  if (!isPlainJsonObject(settings)) {
+    return skip(`.gemini/settings.json is not a JSON object (found ${describeJsonKind(settings)})`);
+  }
+  const servers = settings['mcpServers'];
+  if (!isPlainJsonObject(servers) || Object.keys(servers).length === 0) {
+    return skip(
+      '.gemini/settings.json declares no mcpServers — no project-level Gemini MCP wiring in this directory to judge (user-level and extension MCP servers are not checked by this row)',
+    );
+  }
+
+  // 2. The trust file, located as Gemini CLI locates it.
+  const env = deps?.env ?? process.env;
+  const trustPath = geminiTrustFilePath(cwd, env, deps?.homeDir ?? os.homedir());
+  // An explicit override names a location, not a Gemini CLI home.
+  const fromOverride = Boolean(env[GEMINI_ENV_TRUST_FILE_PATH]);
+  const shownTrustPath = sanitizeGeminiTrustText(trustPath);
+  let trustRaw: string;
+  try {
+    trustRaw = readFile(trustPath);
+    // totem-context: a read failure is this sensor declining to judge — reported as a skip with its reason, never a throw (Tenet 13)
+  } catch (err) {
+    if (isMissingFileError(err)) {
+      // Gemini CLI reads a missing trust file as an empty one: no rule
+      // matches, so the folder is unlisted. A machine with no Gemini CLI home
+      // at all has never set Gemini up, and is not nagged.
+      const trustDir = path.dirname(trustPath);
+      let homeExists: boolean;
+      try {
+        homeExists = exists(trustDir);
+        // totem-context: a failed existence probe is this sensor declining to judge — a skip with its reason, never a throw (Tenet 13)
+      } catch (probeErr) {
+        return skip(
+          `Gemini CLI trust file not found (${shownTrustPath}) and its directory could not be probed: ${errorReason(probeErr)} — trust state not derivable`,
+        );
+      }
+      if (!homeExists) {
+        const shownDir = sanitizeGeminiTrustText(trustDir);
+        return skip(
+          fromOverride
+            ? `no trust file or directory at the GEMINI_CLI_TRUSTED_FOLDERS_PATH location (${shownDir}) — nothing to judge; a Gemini CLI session here will treat this folder as unlisted until it is trusted`
+            : `no Gemini CLI home found (${shownDir}) — Gemini CLI has not been set up for this user, so there is nothing to judge yet; a first Gemini CLI session here will treat this folder as unlisted until it is trusted`,
+        );
+      }
+      return {
+        name,
+        status: 'warn',
+        message: `no Gemini CLI trust file at ${shownTrustPath} — Gemini CLI treats this folder as unlisted, ${mayFilter}`,
+        remediation,
+        gateExempt: true,
+      };
+    }
+    return skip(
+      `Gemini CLI trust file unreadable (${shownTrustPath}): ${errorReason(err)} — trust state not derivable`,
+    );
+  }
+  let trust: unknown;
+  try {
+    trust = JSON.parse(trustRaw);
+    // totem-context: a parse failure is this sensor declining to judge — reported as a skip with its reason, never a throw (Tenet 13)
+  } catch (err) {
+    return skip(
+      `Gemini CLI trust file is not valid strict JSON (${shownTrustPath}): ${errorReason(err)} — Gemini CLI accepts comments in this file; this row reads strict JSON only; trust state not derivable`,
+    );
+  }
+  if (!isPlainJsonObject(trust)) {
+    return skip(
+      `Gemini CLI trust file is not a JSON object (${shownTrustPath}; found ${describeJsonKind(trust)}) — ${rejected}`,
+    );
+  }
+  // A Map, not an object: a `__proto__` key is judged, never dropped. Each key
+  // is resolved against `cwd` here, so a relative key reads the same whoever
+  // calls the row (Gemini CLI resolves it against its own launch cwd).
+  const validated = new Map<string, string>();
+  for (const [key, value] of Object.entries(trust)) {
+    if (typeof value !== 'string' || !GEMINI_TRUST_VALUES.has(value)) {
+      const shown = sanitizeGeminiTrustText(JSON.stringify(value) ?? String(value));
+      return skip(
+        `Gemini CLI trust file carries an unrecognised trust value ${shown} (${shownTrustPath}) — ${rejected}`,
+      );
+    }
+    validated.set(path.resolve(cwd, key), value);
+  }
+
+  // 3. The judgment: Gemini CLI's own rule (see judgeGeminiTrust).
+  const verdict = judgeGeminiTrust(
+    path.resolve(cwd),
+    validated,
+    deps?.platform ?? process.platform,
+    realpath,
+  );
+  if (verdict === 'undecidable') {
+    return skip(
+      "a key in Gemini CLI's trust file, or this folder's path, contains ~ (a Windows short name is resolved natively by Gemini CLI and not by this row) — trust state not derived",
+    );
+  }
+  if (verdict === 'trusted') {
+    return {
+      name,
+      status: 'pass',
+      message: "this folder is trusted by a rule in Gemini CLI's trust file",
+      gateExempt: true,
+    };
+  }
+  const state =
+    verdict === 'do-not-trust' ? 'falls under a DO_NOT_TRUST rule' : 'is not listed as trusted';
+  return {
+    name,
+    status: 'warn',
+    message: `this folder ${state} in Gemini CLI's trust file — Gemini CLI may filter MCP servers here, so the Totem MCP tools may be absent from a Gemini session`,
+    remediation,
+    gateExempt: true,
   };
 }
 
@@ -2315,6 +3067,73 @@ export async function checkFreezes(cwd: string, totemDir = '.totem'): Promise<Di
   }
 }
 
+/** The repo-relative policy path the action-policy row names. */
+const ACTION_POLICY_DISPLAY_FILE = 'action-policy.json';
+
+/**
+ * The first validation error behind a loader failure: the first zod issue when
+ * the cause carries one, else the error's own message.
+ */
+function firstActionPolicyError(err: unknown): string {
+  const cause = err instanceof Error ? err.cause : undefined;
+  const issues =
+    cause && typeof cause === 'object' && Array.isArray((cause as { issues?: unknown }).issues)
+      ? ((cause as { issues: Array<{ path?: unknown; message?: unknown }> }).issues ?? [])
+      : [];
+  const first = issues[0];
+  if (first && typeof first.message === 'string') {
+    const where =
+      Array.isArray(first.path) && first.path.length > 0 ? first.path.join('.') : '(root)';
+    return `${where}: ${first.message}`;
+  }
+  if (cause instanceof Error) return cause.message;
+  return err instanceof Error ? err.message : 'the policy loader threw a non-Error value';
+}
+
+/**
+ * Sensor-only action-policy row (mmnto-ai/totem#3106): reports whether
+ * `<totemDir>/action-policy.json` is absent, valid (row and action-kind
+ * counts) or unreadable. Never `fail`, and `gateExempt` on every arm: a
+ * corrupt policy is reported loudly here while the `action-policy` gate itself
+ * fails closed on it, so doctor `--strict` at any tier never gates on this row.
+ */
+export async function checkActionPolicy(
+  cwd: string,
+  totemDir = '.totem',
+): Promise<DiagnosticResult> {
+  const name = 'Action policy';
+  const shownFile = `${totemDir}/${ACTION_POLICY_DISPLAY_FILE}`;
+  try {
+    const { readActionPolicyConfig } = await import('@mmnto/totem');
+    const config = readActionPolicyConfig(path.join(cwd, totemDir));
+    if (config === null) {
+      return {
+        name,
+        status: 'pass',
+        message: 'No action policy (none configured)',
+        gateExempt: true,
+      };
+    }
+    const kinds = new Set(config.rows.map((r) => r.action_kind));
+    return {
+      name,
+      status: 'pass',
+      message: `${shownFile}: ${config.rows.length} row(s) across ${kinds.size} action kind(s)`,
+      gateExempt: true,
+    };
+    // totem-context: the loader throws fail-closed on a corrupt policy; doctor reports it as a warn-class sensor row while the gate itself blocks on it
+  } catch (err) {
+    return {
+      name,
+      status: 'warn',
+      message: `${shownFile} is unreadable: ${firstActionPolicyError(err)}`,
+      remediation:
+        'Fix the file — the action-policy gate fails closed (blocks) while it is unreadable. This row never gates (sensor-only).',
+      gateExempt: true,
+    };
+  }
+}
+
 /**
  * Ambient worktree-estate row (mmnto-ai/totem#2580, open question 1 ruled (a)).
  * Quiet when the estate is clean, a named SKIP when nothing is registered, and
@@ -2532,7 +3351,7 @@ export async function doctorCommand(options: DoctorOptions = {}): Promise<Diagno
         /** mmnto-ai/totem#2692: threaded into checkGitHooks + checkStaleRules so
          *  neither re-opens the config to learn where `.totem/` actually is. */
         totemDir?: string;
-        hooks?: { tier?: 'strict' | 'standard' };
+        hooks?: { tier?: 'strict' | 'standard'; agentArming?: 'off' | 'strict' };
       }
     | undefined;
   try {
@@ -2576,14 +3395,24 @@ export async function doctorCommand(options: DoctorOptions = {}): Promise<Diagno
     await checkSecretLeaks(cwd, totemDir),
     checkSecretsFileTracked(cwd, totemDir),
     checkAgentsMdCanonical(cwd),
+    // Agent-wiring sensor (mmnto-ai/totem#2933): beside the agent-instruction
+    // row, since it answers whether a Gemini seat here receives the MCP tools
+    // those instructions name. Gate-exempt on every arm.
+    checkGeminiWorkspaceTrust(cwd),
     await checkUpgradeCandidates(cwd, totemDir),
     await checkStaleRules(cwd, totemDir, doctorThresholds),
     await checkGrandfatheredRules(cwd, totemDir),
     await checkFreezes(cwd, totemDir),
+    await checkActionPolicy(cwd, totemDir),
+    await checkStrayTotemMarkers(cwd, totemDir),
     await checkEstate(options.estateSeamsForTest ?? {}),
     // Seat-identity sense (mmnto-ai/totem#2511) — lazily imported so the row's
     // module stays off the cold-start graph, the command-layer discipline.
     await (await import('./doctor-seat-identity.js')).checkSeatIdentity(cwd),
+    // Agent-arming sense (mmnto-ai/totem#3130): warns when `hooks.agentArming`
+    // is unset on a repository with registered seats, whose agent commits and
+    // pushes therefore run the pinned tier. Same lazy import, same exemption.
+    await (await import('./doctor-agent-arming.js')).checkAgentArming(cwd, loadedConfig),
   ];
 
   for (const result of results) {

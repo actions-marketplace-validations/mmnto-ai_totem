@@ -1,0 +1,37 @@
+splitRef: gate5-migration-2263305c
+authoredAfterSplit: true
+heldOutNonInspectionAttestation: true
+rules:
+  - author: totem-claude
+    authoredAt: '2026-09-23'
+    targetDefect: '6ad0d4d5c760a5d6: Technical documentation must avoid marketing-centric terms'
+    structuralClass: forbidden-literal-token
+    record: .totem/rules/mig-6ad0d4d5-marketing-terms-in-docs.rule.yaml
+    positiveFixtures:
+      - pr: 2945
+        filePath: .totem/rules/mig-6ad0d4d5-marketing-terms-in-docs.rule.yaml
+        matchedSpan: examples[0].bad
+        contentHash: 3af662427b0d1896f218ee6e459f4063d59f28c040087c40431d8d3b0b14edc8
+        example: 0
+  - author: totem-claude
+    authoredAt: '2026-09-23'
+    targetDefect: '5afaf8d03f059a41: Emojis are excluded from all documentation files to adhere'
+    structuralClass: forbidden-literal-token
+    record: .totem/rules/mig-5afaf8d0-emoji-in-docs.rule.yaml
+    positiveFixtures:
+      - pr: 2947
+        filePath: .totem/rules/mig-5afaf8d0-emoji-in-docs.rule.yaml
+        matchedSpan: examples[0].bad
+        contentHash: fd8846c9d8ba939897a00e5537a2da09ddf9fb33d8391a90a5fb532f47c11a3c
+        example: 0
+  - author: totem-claude
+    authoredAt: '2026-09-23'
+    targetDefect: '4ae0a01d912f8742: Use canonical CLI command forms'
+    structuralClass: forbidden-literal-token
+    record: .totem/rules/mig-4ae0a01d-bare-totem-extract-alias.rule.yaml
+    positiveFixtures:
+      - pr: 2950
+        filePath: .totem/rules/mig-4ae0a01d-bare-totem-extract-alias.rule.yaml
+        matchedSpan: examples[0].bad
+        contentHash: d6e8358191dc3823e873edf8e588642e780f6ca9210800791d64bd30c3d09b76
+        example: 0
